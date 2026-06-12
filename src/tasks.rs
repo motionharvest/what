@@ -45,6 +45,8 @@ pub struct TaskFrontmatter {
     pub depends_on: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<String>,
     pub needs_attention: bool,
     pub attention_reason: String,
     pub attention_from: Vec<String>,
@@ -154,6 +156,7 @@ pub fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
             depends_on: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
+            done_at: None,
             needs_attention: false,
             attention_reason: String::new(),
             attention_from: Vec::new(),
@@ -249,6 +252,9 @@ pub fn move_task(tasks_dir: &Path, id: &str, status: Status) -> Result<()> {
 
     task.frontmatter.status = status;
     task.frontmatter.updated_at = timestamp_string();
+    if status == Status::Done {
+        task.frontmatter.done_at = Some(task.frontmatter.updated_at.clone());
+    }
     save_task(tasks_dir, &task)?;
 
     if status == Status::Done {
@@ -387,6 +393,7 @@ status: backlog
 depends_on: [d4e5f6]
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
+done_at:
 needs_attention: false
 attention_reason: ""
 attention_from: []
@@ -413,6 +420,7 @@ status: todo
 depends_on: []
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
+done_at:
 needs_attention: false
 attention_reason: ""
 attention_from: []
@@ -431,6 +439,7 @@ status: backlog
 depends_on: []
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
+done_at:
 needs_attention: false
 attention_reason: ""
 attention_from: []

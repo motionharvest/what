@@ -4,13 +4,13 @@ use std::{
     env, fs,
     io::{self, Stdout},
     path::Path,
-    process,
+    process::{self, Command},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -42,11 +42,11 @@ struct App {
     tasks: Vec<tasks::TaskDocument>,
     status_line: Option<String>,
     tasks_dir: &'static Path,
-    dragging_task: Option<String>,
     focused_task: Option<String>,
+    task_action_mode: bool,
     blocked_modal: Option<Vec<BlockedDependency>>,
     detail_task_id: Option<String>,
-    last_click: Option<(String, Instant)>,
+    active_tab: tasks::Status,
 }
 
 impl App {
@@ -67,11 +67,11 @@ impl App {
             tasks: Vec::new(),
             status_line: None,
             tasks_dir: Path::new(".tasks"),
-            dragging_task: None,
             focused_task: None,
+            task_action_mode: false,
             blocked_modal: None,
             detail_task_id: None,
-            last_click: None,
+            active_tab: tasks::Status::Backlog,
         };
         app.refresh_list();
         app
@@ -113,38 +113,247 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.detail_task_id.is_some() {
+            return false;
+        }
+
+        if self.task_action_mode {
+            match key.code {
+                KeyCode::Enter => {
+                    self.detail_task_id = self.focused_task.clone();
+                }
+                KeyCode::Esc => {
+                    self.task_action_mode = false;
+                }
+                KeyCode::Delete => self.delete_focused_task(),
+                KeyCode::Char('b') => self.move_focused_task(tasks::Status::Backlog),
+                KeyCode::Char('i') => self.move_focused_task(tasks::Status::InProgress),
+                KeyCode::Char('s') => self.move_focused_task(tasks::Status::Stopped),
+                KeyCode::Char('d') => self.move_focused_task(tasks::Status::Done),
+                KeyCode::Up => self.focus_prev_task(),
+                KeyCode::Down => self.focus_next_task(),
+                _ => {}
+            }
+            return false;
+        }
+
         match key.code {
             KeyCode::Char(c) => {
                 self.task.insert(self.task_cursor, c);
-                self.task_cursor += 1;
+                self.task_cursor += c.len_utf8();
             }
             KeyCode::Backspace => {
                 if self.task_cursor > 0 {
-                    self.task_cursor -= 1;
-                    self.task.remove(self.task_cursor);
+                    let prev = prev_char_boundary(&self.task, self.task_cursor);
+                    self.task.drain(prev..self.task_cursor);
+                    self.task_cursor = prev;
                 }
             }
             KeyCode::Delete => {
-                if self.task_cursor < self.task.len() {
-                    self.task.remove(self.task_cursor);
+                if self.focused_task.is_some() {
+                    self.delete_focused_task();
+                } else if self.task_cursor < self.task.len() {
+                    let next = next_char_boundary(&self.task, self.task_cursor);
+                    self.task.drain(self.task_cursor..next);
                 }
             }
             KeyCode::Left => {
-                self.task_cursor = self.task_cursor.saturating_sub(1);
+                self.task_cursor = prev_char_boundary(&self.task, self.task_cursor);
             }
             KeyCode::Right => {
-                self.task_cursor = (self.task_cursor + 1).min(self.task.len());
+                self.task_cursor = next_char_boundary(&self.task, self.task_cursor);
             }
             KeyCode::Home => self.task_cursor = 0,
             KeyCode::End => self.task_cursor = self.task.len(),
-            KeyCode::Enter => self.submit(),
-            KeyCode::Tab => {}
+            KeyCode::Tab => {
+                self.active_tab = next_status(self.active_tab);
+            }
+            KeyCode::BackTab => {
+                self.active_tab = prev_status(self.active_tab);
+            }
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if self.focused_task.is_some() {
+                        return true;
+                    }
+                } else if self.focused_task.is_some() {
+                    self.task_action_mode = true;
+                } else {
+                    self.submit();
+                }
+            }
+            KeyCode::Up => self.focus_prev_task(),
+            KeyCode::Down => self.focus_next_task(),
             _ => {}
+        }
+        false
+    }
+
+    fn move_focused_task(&mut self, status: tasks::Status) {
+        let Some(id) = self.focused_task.clone() else {
+            return;
+        };
+
+        match tasks::move_task(self.tasks_dir, &id, status) {
+            Ok(()) => {
+                self.status_line = Some(format!("Moved {id} to {}", status.as_header()));
+                self.refresh_list();
+                self.active_tab = status;
+                self.focused_task = Some(id);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.starts_with("Blocked by unmet dependencies:") {
+                    let ids = msg
+                        .trim_start_matches("Blocked by unmet dependencies:")
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>();
+                    let deps = ids
+                        .into_iter()
+                        .map(|dep_id| {
+                            let (title, dep_status) = self
+                                .tasks
+                                .iter()
+                                .find(|t| t.frontmatter.id == dep_id)
+                                .map(|t| (t.frontmatter.title.clone(), t.frontmatter.status))
+                                .unwrap_or_else(|| ("(missing)".to_string(), tasks::Status::Backlog));
+                            BlockedDependency {
+                                id: dep_id,
+                                title,
+                                status: dep_status,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    self.blocked_modal = Some(deps);
+                }
+                self.status_line = Some(msg);
+            }
+        }
+    }
+
+    fn delete_focused_task(&mut self) {
+        let Some(id) = self.focused_task.clone() else {
+            return;
+        };
+
+        let visible_ids: Vec<String> = self
+            .visible_tasks()
+            .into_iter()
+            .map(|task| task.frontmatter.id.clone())
+            .collect();
+        let next_focus = visible_ids
+            .iter()
+            .position(|task_id| task_id == &id)
+            .and_then(|idx| {
+                if idx > 0 {
+                    Some(visible_ids[idx - 1].clone())
+                } else {
+                    visible_ids.get(1).cloned()
+                }
+            });
+
+        match tasks::delete_task(self.tasks_dir, &id) {
+            Ok(updated) => {
+                self.refresh_list();
+                self.focused_task = next_focus;
+                if updated.is_empty() {
+                    self.status_line = Some(format!("Deleted {id}"));
+                } else {
+                    self.status_line = Some(format!(
+                        "Deleted {id}; updated dependents: {}",
+                        updated.join(", ")
+                    ));
+                }
+            }
+            Err(err) => {
+                self.status_line = Some(format!("Failed to delete {id}: {err}"));
+            }
+        }
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        self.task.insert_str(self.task_cursor, text);
+        self.task_cursor += text.len();
+    }
+
+    fn visible_tasks(&self) -> Vec<&tasks::TaskDocument> {
+        self.tasks
+            .iter()
+            .filter(|t| t.frontmatter.status == self.active_tab)
+            .collect()
+    }
+
+    fn focus_next_task(&mut self) {
+        let tasks = self.visible_tasks();
+        if tasks.is_empty() {
+            self.focused_task = None;
+            return;
+        }
+        let next_idx = self
+            .focused_task
+            .as_deref()
+            .and_then(|id| tasks.iter().position(|t| t.frontmatter.id == id))
+            .map(|idx| (idx + 1).min(tasks.len() - 1))
+            .unwrap_or(0);
+        self.focused_task = Some(tasks[next_idx].frontmatter.id.clone());
+    }
+
+    fn focus_prev_task(&mut self) {
+        let tasks = self.visible_tasks();
+        if tasks.is_empty() {
+            self.focused_task = None;
+            return;
+        }
+        let prev_idx = self
+            .focused_task
+            .as_deref()
+            .and_then(|id| tasks.iter().position(|t| t.frontmatter.id == id))
+            .map(|idx| idx.saturating_sub(1))
+            .unwrap_or(0);
+        self.focused_task = Some(tasks[prev_idx].frontmatter.id.clone());
+    }
+
+    fn open_in_editor(&mut self, id: &str) -> bool {
+        let path = self.tasks_dir.join(format!("{id}.md"));
+        let editor = env::var("VISUAL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "vi".to_string());
+
+        let mut parts = editor.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            self.status_line = Some("Invalid EDITOR setting".to_string());
+            return false;
+        };
+
+        let mut command = Command::new(cmd);
+        command.args(parts);
+        command.arg(path);
+
+        match command.status() {
+            Ok(status) if status.success() => {
+                self.refresh_list();
+                self.status_line = Some(format!("Edited {id}"));
+                true
+            }
+            Ok(status) => {
+                self.status_line = Some(format!("Editor exited with status {status}"));
+                false
+            }
+            Err(err) => {
+                self.status_line = Some(format!("Failed to launch editor: {err}"));
+                false
+            }
         }
     }
 
     fn handle_mouse(&mut self, m: MouseEvent, area: Rect) {
+        let metrics = ui_metrics(area, self.prompt.len(), &self.task);
+
         if self.detail_task_id.is_some() {
             if matches!(m.kind, MouseEventKind::Down(_)) {
                 self.detail_task_id = None;
@@ -152,113 +361,57 @@ impl App {
             return;
         }
 
+        if !matches!(m.kind, MouseEventKind::Down(_)) {
+            return;
+        }
+
+        if let Some(status) = tab_at_position(area, metrics.tabs_y, m.column, m.row) {
+            self.active_tab = status;
+            return;
+        }
+
         if self.blocked_modal.is_some() {
-            if matches!(m.kind, MouseEventKind::Down(_)) {
-                let modal = centered_rect(60, 50, area);
-                let list_y = modal.y + 3;
-                let selected = self.blocked_modal.as_ref().and_then(|deps| {
-                    deps.iter().enumerate().find_map(|(idx, dep)| {
-                        let y = list_y + idx as u16;
-                        if m.row == y {
-                            Some(dep.clone())
-                        } else {
-                            None
-                        }
-                    })
-                });
-
-                if let Some(dep) = selected {
-                    self.focused_task = Some(dep.id.clone());
-                    self.blocked_modal = None;
-                    self.status_line = Some(format!(
-                        "Dependency selected: {} {} ({})",
-                        dep.id,
-                        dep.title,
-                        dep.status.as_header()
-                    ));
-                    return;
-                }
-
-                if let Some(id) = task_at_position(&self.tasks, area, m.column, m.row) {
-                    if tasks::acknowledge_attention(self.tasks_dir, &id).unwrap_or(false) {
-                        self.status_line = Some(format!("Acknowledged attention on {id}"));
-                        self.refresh_list();
-                        return;
+            let modal = centered_rect(60, 50, area);
+            let list_y = modal.y + 3;
+            let selected = self.blocked_modal.as_ref().and_then(|deps| {
+                deps.iter().enumerate().find_map(|(idx, dep)| {
+                    let y = list_y + idx as u16;
+                    if m.row == y {
+                        Some(dep.clone())
+                    } else {
+                        None
                     }
-                }
+                })
+            });
+
+            if let Some(dep) = selected {
+                self.focused_task = Some(dep.id.clone());
+                self.active_tab = dep.status;
+                self.blocked_modal = None;
+                self.status_line = Some(format!(
+                    "Dependency selected: {} {} ({})",
+                    dep.id,
+                    dep.title,
+                    dep.status.as_header()
+                ));
             }
             return;
         }
 
-        match m.kind {
-            MouseEventKind::Down(_) => {
-                if let Some(id) = task_at_position(&self.tasks, area, m.column, m.row) {
-                    let now = Instant::now();
-                    let is_double_click = self
-                        .last_click
-                        .as_ref()
-                        .map(|(last_id, at)| last_id == &id && now.duration_since(*at) <= Duration::from_millis(500))
-                        .unwrap_or(false);
-
-                    if is_double_click {
-                        self.detail_task_id = Some(id.clone());
-                        self.dragging_task = None;
-                        self.last_click = None;
-                        return;
-                    }
-
-                    self.last_click = Some((id.clone(), now));
-                    self.dragging_task = Some(id.clone());
-                    self.focused_task = Some(id);
-                }
+        if let Some(id) = task_at_position(
+            &self.tasks,
+            area,
+            metrics.board_y,
+            self.active_tab,
+            m.column,
+            m.row,
+        ) {
+            self.focused_task = Some(id.clone());
+            self.task_action_mode = false;
+            if tasks::acknowledge_attention(self.tasks_dir, &id).unwrap_or(false) {
+                self.status_line = Some(format!("Acknowledged attention on {id}"));
+                self.refresh_list();
             }
-            MouseEventKind::Up(_) => {
-                if let Some(id) = self.dragging_task.take() {
-                    if let Some(target_status) = status_for_column(area, m.column, m.row) {
-                        match tasks::move_task(self.tasks_dir, &id, target_status) {
-                            Ok(()) => {
-                                self.status_line =
-                                    Some(format!("Moved {id} to {}", target_status.as_header()));
-                                self.refresh_list();
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if msg.starts_with("Blocked by unmet dependencies:") {
-                                    let ids = msg
-                                        .trim_start_matches("Blocked by unmet dependencies:")
-                                        .split(',')
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .collect::<Vec<_>>();
-                                    let deps = ids
-                                        .into_iter()
-                                        .map(|dep_id| {
-                                            let (title, status) = self
-                                                .tasks
-                                                .iter()
-                                                .find(|t| t.frontmatter.id == dep_id)
-                                                .map(|t| {
-                                                    (t.frontmatter.title.clone(), t.frontmatter.status)
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    ("(missing)".to_string(), tasks::Status::Backlog)
-                                                });
-                                            BlockedDependency {
-                                                id: dep_id,
-                                                title,
-                                                status,
-                                            }
-                                        })
-                                        .collect::<Vec<_>>();
-                                    self.blocked_modal = Some(deps);
-                                }
-                                self.status_line = Some(msg);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -294,8 +447,38 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
-                Event::Key(k) if k.code == KeyCode::Esc => break,
-                Event::Key(k) => app.handle_key(k),
+                Event::Key(k) if k.code == KeyCode::Esc => {
+                    if app.detail_task_id.is_some() {
+                        app.detail_task_id = None;
+                    } else if app.task_action_mode {
+                        app.task_action_mode = false;
+                    } else if app.focused_task.is_some() {
+                        app.focused_task = None;
+                    } else {
+                        break;
+                    }
+                }
+                Event::Key(k) => {
+                    let should_edit = app.handle_key(k);
+                    if should_edit {
+                        if let Some(id) = app.focused_task.clone() {
+                            disable_raw_mode()?;
+                            execute!(
+                                terminal.backend_mut(),
+                                LeaveAlternateScreen,
+                                crossterm::event::DisableMouseCapture
+                            )?;
+                            let _ = app.open_in_editor(&id);
+                            enable_raw_mode()?;
+                            execute!(
+                                terminal.backend_mut(),
+                                EnterAlternateScreen,
+                                crossterm::event::EnableMouseCapture
+                            )?;
+                        }
+                    }
+                }
+                Event::Paste(text) => app.insert_text(&text),
                 Event::Mouse(m) => {
                     let area = terminal.size()?;
                     app.handle_mouse(m, area);
@@ -438,60 +621,162 @@ fn ui(f: &mut Frame, app: &App) {
     let status = if app.sent_at.is_some() { "✓ " } else { "  " };
     let prompt_len = app.prompt.len() as u16;
     let status_len = 2u16;
+    let metrics = ui_metrics(area, app.prompt.len(), &app.task);
     let input_x = status_len + prompt_len + 1;
-    let input_width = area.width.saturating_sub(input_x);
 
     let y = 1;
     f.render_widget(Paragraph::new(status), Rect::new(0, y, status_len, 1));
     f.render_widget(Paragraph::new(app.prompt.as_str()), Rect::new(status_len, y, prompt_len, 1));
 
     let input_style = Style::default().bg(Color::Rgb(40, 40, 40));
-    let input_text = format!("{:<width$}", app.task, width = input_width as usize);
-    let input = Paragraph::new(input_text).style(input_style);
-    f.render_widget(input, Rect::new(input_x, y, input_width, 1));
+    let wrap_width = input_wrap_width(metrics.input_width) as usize;
+    let input_lines = wrap_for_input_display(&app.task, wrap_width);
+    let input = Paragraph::new(input_lines.join("\n")).style(input_style);
+    f.render_widget(
+        input,
+        Rect::new(input_x, y, metrics.input_width, metrics.input_height),
+    );
 
-    let board_y = y + 3;
+    let divider_y = metrics.divider_y;
+    if divider_y < area.height {
+        let divider = "─".repeat(area.width as usize);
+        f.render_widget(
+            Paragraph::new(divider).style(Style::default().fg(Color::White)),
+            Rect::new(0, divider_y, area.width, 1),
+        );
+
+        let tab_rects_for_divider = tab_rects(area, metrics.tabs_y);
+        if let Some(active_idx) = tasks::Status::ordered()
+            .iter()
+            .position(|s| *s == app.active_tab)
+        {
+            let rect = tab_rects_for_divider[active_idx];
+            let width = rect.width.min(area.width.saturating_sub(rect.x));
+            if width > 0 {
+                let layered = "▀".repeat(width as usize);
+                f.render_widget(
+                    Paragraph::new(layered)
+                        .style(Style::default().fg(Color::White).bg(Color::Rgb(70, 70, 140))),
+                    Rect::new(rect.x, divider_y, width, 1),
+                );
+            }
+        }
+    }
+
+    let tabs_y = metrics.tabs_y;
+    let board_y = metrics.board_y;
     let board_height = area.height.saturating_sub(board_y);
+
+    let statuses = tasks::Status::ordered();
+    let tab_rects = tab_rects(area, tabs_y);
+    for (idx, status) in statuses.iter().enumerate() {
+        let is_active = *status == app.active_tab;
+        let label = format!("   {}   ", status.as_header());
+        let style = if is_active {
+            Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        f.render_widget(Paragraph::new(label).style(style), tab_rects[idx]);
+    }
+
+    let tab_underline_y = tabs_y + 1;
+    if tab_underline_y < area.height {
+        let mut underline_chars = vec!['─'; area.width as usize];
+        if let Some(active_idx) = statuses.iter().position(|s| *s == app.active_tab) {
+            let rect = tab_rects[active_idx];
+            let start = rect.x.min(area.width) as usize;
+            let end = (rect.x + rect.width).min(area.width) as usize;
+            for ch in underline_chars.iter_mut().take(end).skip(start) {
+                *ch = '▀';
+            }
+        }
+        let underline: String = underline_chars.into_iter().collect();
+        f.render_widget(
+            Paragraph::new(underline).style(Style::default().fg(Color::Rgb(70, 70, 140))),
+            Rect::new(0, tab_underline_y, area.width, 1),
+        );
+    }
+
     if board_height > 0 {
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-            ])
-            .split(Rect::new(0, board_y, area.width, board_height));
+        let mut lines = vec![];
+        let date_header = if app.active_tab == tasks::Status::Done {
+            "done on"
+        } else {
+            "created"
+        };
+        lines.push(Line::from(format!(
+            "  {:<8} {:<20} {}",
+            "id", date_header, "name"
+        )));
+        lines.push(Line::from(""));
 
-        for (idx, status) in tasks::Status::ordered().iter().enumerate() {
-            let mut lines = vec![Line::from(status.as_header().to_string()), Line::from("")];
-            for task in app.tasks.iter().filter(|t| t.frontmatter.status == *status) {
-                let mut prefix = "";
-                if app.focused_task.as_deref() == Some(task.frontmatter.id.as_str()) {
-                    prefix = "> ";
-                } else if task.frontmatter.needs_attention {
-                    prefix = "! ";
+        for task in app.tasks.iter().filter(|t| t.frontmatter.status == app.active_tab) {
+            let is_focused = app.focused_task.as_deref() == Some(task.frontmatter.id.as_str());
+            let mut prefix = "  ";
+            if is_focused {
+                prefix = "> ";
+            } else if task.frontmatter.needs_attention {
+                prefix = "! ";
+            }
+
+            let date_value = if app.active_tab == tasks::Status::Done {
+                task.frontmatter.done_at.as_deref().unwrap_or(&task.frontmatter.updated_at)
+            } else {
+                &task.frontmatter.created_at
+            };
+
+            let wrapped_title = wrap_for_title_display(&task.frontmatter.title, title_wrap_width(area.width));
+            let first_line = format!(
+                "{prefix}{:<8} {:<20} {}",
+                task.frontmatter.id,
+                format_created_date(date_value),
+                wrapped_title.first().cloned().unwrap_or_default()
+            );
+
+            if is_focused && app.task_action_mode {
+                lines.push(Line::styled(
+                    first_line,
+                    Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White),
+                ));
+            } else {
+                lines.push(Line::from(first_line));
+            }
+
+            for segment in wrapped_title.iter().skip(1) {
+                let continuation = format!("  {:<8} {:<20} {}", "", "", segment);
+                if is_focused && app.task_action_mode {
+                    lines.push(Line::styled(
+                        continuation,
+                        Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White),
+                    ));
+                } else {
+                    lines.push(Line::from(continuation));
                 }
-                lines.push(Line::from(format!("{prefix}{} {}", task.frontmatter.id, task.frontmatter.title)));
             }
-
-            let mut block = Block::default().borders(Borders::ALL);
-            if app.dragging_task.is_some() {
-                block = block.border_style(Style::default().fg(Color::DarkGray));
-            }
-            if app
-                .tasks
-                .iter()
-                .any(|t| t.frontmatter.status == *status && t.frontmatter.needs_attention)
-            {
-                block = block.border_style(Style::default().fg(Color::LightRed));
-            }
-            f.render_widget(Paragraph::new(lines).block(block), columns[idx]);
         }
 
-        if let Some(msg) = &app.status_line {
-            let status_rect = Rect::new(0, board_y.saturating_sub(1), area.width, 1);
-            f.render_widget(Paragraph::new(msg.as_str()), status_rect);
+        if lines.is_empty() {
+            lines.push(Line::from("(no tasks)"));
+        }
+
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(0, board_y, area.width, board_height),
+        );
+
+        let mut status_msg = app.status_line.clone().unwrap_or_default();
+        if app.task_action_mode {
+            let hint = "Action mode: b=backlog i=in-progress s=stopped d=done enter=details esc=cancel";
+            status_msg = if status_msg.is_empty() {
+                hint.to_string()
+            } else {
+                format!("{status_msg} | {hint}")
+            };
+        }
+        if !status_msg.is_empty() {
+            let status_rect = Rect::new(0, tabs_y.saturating_sub(1), area.width, 1);
+            f.render_widget(Paragraph::new(status_msg), status_rect);
         }
     }
 
@@ -514,6 +799,13 @@ fn ui(f: &mut Frame, app: &App) {
                 )),
                 Line::from(format!("created_at: {}", task.frontmatter.created_at)),
                 Line::from(format!("updated_at: {}", task.frontmatter.updated_at)),
+                Line::from(format!(
+                    "done_at: {}",
+                    task.frontmatter
+                        .done_at
+                        .clone()
+                        .unwrap_or_else(|| "".to_string())
+                )),
                 Line::from(format!("needs_attention: {}", task.frontmatter.needs_attention)),
                 Line::from(format!("attention_reason: {}", task.frontmatter.attention_reason)),
                 Line::from(format!(
@@ -564,7 +856,11 @@ fn ui(f: &mut Frame, app: &App) {
         );
     }
 
-    f.set_cursor(input_x + app.task_cursor as u16, y);
+    let cursor_byte = app.task_cursor.min(app.task.len());
+    let (cursor_row, cursor_col) = input_cursor_visual_position(&app.task, cursor_byte, wrap_width);
+    let cursor_x = input_x + cursor_col as u16;
+    let cursor_y = y + (cursor_row as u16).min(metrics.input_height.saturating_sub(1));
+    f.set_cursor(cursor_x, cursor_y);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -587,65 +883,314 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn status_for_column(area: Rect, x: u16, y: u16) -> Option<tasks::Status> {
-    let board_y = 4;
-    if y < board_y || x >= area.width {
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    if idx == 0 {
+        return 0;
+    }
+    let mut i = idx.min(s.len()) - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx + 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn next_status(status: tasks::Status) -> tasks::Status {
+    match status {
+        tasks::Status::Backlog => tasks::Status::InProgress,
+        tasks::Status::InProgress => tasks::Status::Stopped,
+        tasks::Status::Stopped => tasks::Status::Done,
+        tasks::Status::Done => tasks::Status::Backlog,
+    }
+}
+
+fn prev_status(status: tasks::Status) -> tasks::Status {
+    match status {
+        tasks::Status::Backlog => tasks::Status::Done,
+        tasks::Status::InProgress => tasks::Status::Backlog,
+        tasks::Status::Stopped => tasks::Status::InProgress,
+        tasks::Status::Done => tasks::Status::Stopped,
+    }
+}
+
+struct UiMetrics {
+    input_width: u16,
+    input_height: u16,
+    divider_y: u16,
+    tabs_y: u16,
+    board_y: u16,
+}
+
+fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
+    let status_len = 2u16;
+    let prompt_len = prompt_len_chars as u16;
+    let input_x = status_len + prompt_len + 1;
+    let input_width = area.width.saturating_sub(input_x).max(1);
+    let wrap_width = input_wrap_width(input_width) as usize;
+
+    let needed_lines = wrap_for_input_display(task, wrap_width).len() as u16;
+    let input_height = needed_lines.max(1);
+
+    let y = 1;
+    let divider_y = y + input_height + 1;
+    let tabs_y = divider_y + 1;
+    let board_y = tabs_y + 2;
+
+    UiMetrics {
+        input_width,
+        input_height,
+        divider_y,
+        tabs_y,
+        board_y,
+    }
+}
+
+fn input_wrap_width(input_width: u16) -> u16 {
+    input_width.saturating_sub(1).max(1)
+}
+
+fn title_wrap_width(total_width: u16) -> usize {
+    let inner_width = total_width.saturating_sub(2);
+    let fixed_columns = 2 + 8 + 1 + 20 + 1;
+    inner_width.saturating_sub(fixed_columns).max(1) as usize
+}
+
+fn wrap_for_input_display(task: &str, wrap_width: usize) -> Vec<String> {
+    if wrap_width == 0 {
+        return vec![task.to_string()];
+    }
+    if task.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for ch in task.chars() {
+        let ch_len = 1usize;
+        if current_len + ch_len > wrap_width {
+            lines.push(current);
+            current = String::new();
+            current_len = 0;
+        }
+        current.push(ch);
+        current_len += ch_len;
+    }
+
+    lines.push(current);
+    lines
+}
+
+fn wrap_for_title_display(task: &str, wrap_width: usize) -> Vec<String> {
+    if wrap_width == 0 {
+        return vec![task.to_string()];
+    }
+    let text = task.trim();
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+
+        if current.is_empty() {
+            if word_len <= wrap_width {
+                current.push_str(word);
+            } else {
+                // Fallback for a single overlong token: keep existing hard-wrap behavior.
+                lines.extend(wrap_for_input_display(word, wrap_width));
+            }
+            continue;
+        }
+
+        let current_len = current.chars().count();
+        if current_len + 1 + word_len <= wrap_width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(current);
+            current = String::new();
+            if word_len <= wrap_width {
+                current.push_str(word);
+            } else {
+                lines.extend(wrap_for_input_display(word, wrap_width));
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
+}
+
+fn input_cursor_visual_position(task: &str, cursor_byte: usize, wrap_width: usize) -> (usize, usize) {
+    if wrap_width == 0 {
+        return (0, 0);
+    }
+
+    let mut row = 0usize;
+    let mut col = 0usize;
+
+    for (idx, ch) in task.char_indices() {
+        if idx >= cursor_byte {
+            break;
+        }
+
+        if col + 1 > wrap_width {
+            row += 1;
+            col = 0;
+        }
+
+        col += 1;
+        let _ = ch;
+        if col == wrap_width {
+            // next character begins a new wrapped row
+            row += 1;
+            col = 0;
+        }
+    }
+
+    (row, col)
+}
+
+fn tab_rects(area: Rect, tabs_y: u16) -> [Rect; 4] {
+    let mut rects = [Rect::new(0, tabs_y, 0, 1); 4];
+    let mut x = 0u16;
+
+    for (idx, status) in tasks::Status::ordered().iter().enumerate() {
+        let label = format!("   {}   ", status.as_header());
+        let label_width = label.chars().count() as u16;
+        let width = label_width.min(area.width.saturating_sub(x));
+        rects[idx] = Rect::new(x, tabs_y, width, 1);
+        x = x.saturating_add(width);
+    }
+
+    rects
+}
+
+fn tab_at_position(area: Rect, tabs_y: u16, x: u16, y: u16) -> Option<tasks::Status> {
+    if x >= area.width {
         return None;
     }
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
-        .split(Rect::new(0, board_y, area.width, area.height.saturating_sub(board_y)));
-
-    for (idx, rect) in columns.iter().enumerate() {
-        if x >= rect.x && x < rect.x + rect.width {
+    let tabs = tab_rects(area, tabs_y);
+    for (idx, rect) in tabs.iter().enumerate() {
+        if y >= rect.y && y < rect.y + rect.height && x >= rect.x && x < rect.x + rect.width {
             return Some(tasks::Status::ordered()[idx]);
         }
     }
     None
 }
 
-fn task_at_position(tasks: &[tasks::TaskDocument], area: Rect, x: u16, y: u16) -> Option<String> {
-    let board_y = 4;
+fn task_at_position(
+    tasks: &[tasks::TaskDocument],
+    area: Rect,
+    board_y: u16,
+    active_tab: tasks::Status,
+    x: u16,
+    y: u16,
+) -> Option<String> {
     if y < board_y || x >= area.width {
         return None;
     }
 
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
-        .split(Rect::new(0, board_y, area.width, area.height.saturating_sub(board_y)));
+    let header_rows = 2;
+    let start_y = board_y + 1 + header_rows;
+    let mut current_y = start_y;
 
-    for (idx, rect) in columns.iter().enumerate() {
-        if x < rect.x || x >= rect.x + rect.width {
-            continue;
+    for task in tasks.iter().filter(|t| t.frontmatter.status == active_tab) {
+        let wrapped_title_rows = wrap_for_title_display(&task.frontmatter.title, title_wrap_width(area.width));
+        let row_count = wrapped_title_rows.len().max(1) as u16;
+        if y >= current_y && y < current_y + row_count {
+            return Some(task.frontmatter.id.clone());
         }
-        let status = tasks::Status::ordered()[idx];
-        let status_tasks: Vec<&tasks::TaskDocument> = tasks
-            .iter()
-            .filter(|t| t.frontmatter.status == status)
-            .collect();
+        current_y = current_y.saturating_add(row_count);
+    }
+    None
+}
 
-        // inside block: border+header+blank, tasks start at +3
-        let start_y = rect.y + 3;
-        for (row, task) in status_tasks.iter().enumerate() {
-            if y == start_y + row as u16 {
-                return Some(task.frontmatter.id.clone());
-            }
+fn format_created_date(created_at: &str) -> String {
+    if let Some(secs_str) = created_at.strip_prefix("unix:") {
+        if let Ok(secs) = secs_str.parse::<i64>() {
+            return format_unix_mmdd(secs);
         }
     }
+    created_at.to_string()
+}
 
-    None
+fn format_unix_mmdd(secs: i64) -> String {
+    const EST_OFFSET_SECS: i64 = -5 * 3_600;
+
+    let est_secs = secs.saturating_add(EST_OFFSET_SECS);
+    if est_secs < 0 {
+        return "unknown".to_string();
+    }
+
+    let secs = est_secs as u64;
+    let days = secs / 86_400;
+    let secs_in_day = secs % 86_400;
+
+    let (year, month, day) = civil_from_days(days as i64);
+    let _ = year;
+    let mon = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "???",
+    };
+
+    let hour24 = (secs_in_day / 3_600) as u32;
+    let minute = ((secs_in_day % 3_600) / 60) as u32;
+    let (ampm, hour12) = match hour24 {
+        0 => ("AM", 12),
+        1..=11 => ("AM", hour24),
+        12 => ("PM", 12),
+        _ => ("PM", hour24 - 12),
+    };
+
+    format!("{} {:>2} {}:{:02}{}", mon, day, hour12, minute, ampm)
+}
+
+fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i32 + era as i32 * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
 }
 
 #[cfg(test)]
