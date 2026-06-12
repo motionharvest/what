@@ -1,0 +1,11 @@
+# Local task/workflow state
+.tasks/
+.backlog-task-create.json
+
+# Rust build artifacts
+/target/
+
+# Backup files
+*~
+*.swp
+*.swo
