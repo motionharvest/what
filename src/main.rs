@@ -87,6 +87,12 @@ enum MouseOutcome {
     EditTask,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusArea {
+    Input,
+    Board,
+}
+
 fn preferred_editor() -> String {
     env::var("VISUAL")
         .ok()
@@ -159,6 +165,7 @@ struct App {
     detail_task_id: Option<String>,
     entry_form: Option<EntryForm>,
     active_tab: tasks::Status,
+    focus_area: FocusArea,
 }
 
 impl App {
@@ -185,6 +192,7 @@ impl App {
             detail_task_id: None,
             entry_form: None,
             active_tab: tasks::Status::Backlog,
+            focus_area: FocusArea::Input,
         };
         app.refresh_list();
         app
@@ -342,6 +350,7 @@ impl App {
                 EntryField::Status => {
                     form.status = match c {
                         'b' | 'B' => tasks::Status::Backlog,
+                        'r' | 'R' => tasks::Status::Ready,
                         'i' | 'I' => tasks::Status::InProgress,
                         's' | 'S' => tasks::Status::Stopped,
                         'd' | 'D' => tasks::Status::Done,
@@ -406,6 +415,7 @@ impl App {
         }
 
         if self.task_action_mode {
+            self.focus_board();
             match key.code {
                 KeyCode::Enter => {
                     return KeyOutcome::EditTask;
@@ -415,6 +425,7 @@ impl App {
                 }
                 KeyCode::Delete => self.delete_focused_task(),
                 KeyCode::Char('b') => self.move_focused_task(tasks::Status::Backlog),
+                KeyCode::Char('r') => self.move_focused_task(tasks::Status::Ready),
                 KeyCode::Char('i') => self.move_focused_task(tasks::Status::InProgress),
                 KeyCode::Char('s') => self.move_focused_task(tasks::Status::Stopped),
                 KeyCode::Char('d') => self.move_focused_task(tasks::Status::Done),
@@ -430,8 +441,10 @@ impl App {
         match key.code {
             KeyCode::Char(c) => {
                 if (c == 'a' || c == 'A') && self.focused_task.is_some() && self.task.is_empty() {
+                    self.focus_board();
                     self.task_action_mode = true;
                 } else if (c == 'v' || c == 'V') && self.focused_task.is_some() && self.task.is_empty() {
+                    self.focus_board();
                     self.detail_task_id = self.focused_task.clone();
                 } else {
                     self.begin_input_edit();
@@ -440,15 +453,14 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                self.begin_input_edit();
-                if self.task_cursor > 0 {
+                if self.focus_area == FocusArea::Input && self.task_cursor > 0 {
                     let prev = prev_char_boundary(&self.task, self.task_cursor);
                     self.task.drain(prev..self.task_cursor);
                     self.task_cursor = prev;
                 }
             }
             KeyCode::Delete => {
-                if self.focused_task.is_some() {
+                if self.focused_task.is_some() && self.focus_area == FocusArea::Board {
                     self.delete_focused_task();
                 } else {
                     self.begin_input_edit();
@@ -459,25 +471,31 @@ impl App {
                 }
             }
             KeyCode::Left => {
-                self.begin_input_edit();
-                self.task_cursor = prev_char_boundary(&self.task, self.task_cursor);
+                if self.focus_area == FocusArea::Input {
+                    self.task_cursor = prev_char_boundary(&self.task, self.task_cursor);
+                }
             }
             KeyCode::Right => {
-                self.begin_input_edit();
-                self.task_cursor = next_char_boundary(&self.task, self.task_cursor);
+                if self.focus_area == FocusArea::Input {
+                    self.task_cursor = next_char_boundary(&self.task, self.task_cursor);
+                }
             }
             KeyCode::Home => {
-                self.begin_input_edit();
-                self.task_cursor = 0;
+                if self.focus_area == FocusArea::Input {
+                    self.task_cursor = 0;
+                }
             }
             KeyCode::End => {
-                self.begin_input_edit();
-                self.task_cursor = self.task.len();
+                if self.focus_area == FocusArea::Input {
+                    self.task_cursor = self.task.len();
+                }
             }
             KeyCode::Tab => {
+                self.focus_board();
                 self.active_tab = next_status(self.active_tab);
             }
             KeyCode::BackTab => {
+                self.focus_board();
                 self.active_tab = prev_status(self.active_tab);
             }
             KeyCode::F(2) => {
@@ -491,7 +509,10 @@ impl App {
                 focused_task: self.focused_task.is_some(),
             }) {
                 EnterAction::Submit => self.submit(),
-                EnterAction::TaskActionMode => self.task_action_mode = true,
+                EnterAction::TaskActionMode => {
+                    self.focus_board();
+                    self.task_action_mode = true;
+                }
             },
             KeyCode::Up => {
                 if self.task.is_empty() {
@@ -617,6 +638,17 @@ impl App {
     fn begin_input_edit(&mut self) {
         self.focused_task = None;
         self.task_action_mode = false;
+        self.focus_area = FocusArea::Input;
+    }
+
+    fn focus_input(&mut self) {
+        self.task_action_mode = false;
+        self.focused_task = None;
+        self.focus_area = FocusArea::Input;
+    }
+
+    fn focus_board(&mut self) {
+        self.focus_area = FocusArea::Board;
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -633,6 +665,7 @@ impl App {
     }
 
     fn focus_next_task(&mut self) {
+        self.focus_board();
         let tasks = self.visible_tasks();
         if tasks.is_empty() {
             self.focused_task = None;
@@ -648,6 +681,7 @@ impl App {
     }
 
     fn focus_prev_task(&mut self) {
+        self.focus_board();
         let tasks = self.visible_tasks();
         if tasks.is_empty() {
             self.focused_task = None;
@@ -700,8 +734,16 @@ impl App {
             return MouseOutcome::Handled;
         }
 
+        let prompt_len = self.prompt.len() as u16;
+        let input_rect = input_rect(area, prompt_len, &metrics);
+        if input_rect.contains(ratatui::layout::Position::new(m.column, m.row)) {
+            self.focus_input();
+            return MouseOutcome::Handled;
+        }
+
         let counts = tab_counts(&self.tasks);
         if let Some(status) = tab_at_position(area, metrics.tabs_y, &counts, m.column, m.row) {
+            self.focus_board();
             self.active_tab = status;
             return MouseOutcome::Handled;
         }
@@ -721,6 +763,7 @@ impl App {
             });
 
             if let Some(dep) = selected {
+                self.focus_board();
                 self.focused_task = Some(dep.id.clone());
                 self.active_tab = dep.status;
                 self.blocked_modal = None;
@@ -750,12 +793,18 @@ impl App {
                 return MouseOutcome::EditTask;
             }
 
+            self.focus_board();
             self.focused_task = Some(id.clone());
             self.task_action_mode = true;
             if tasks::acknowledge_attention(self.tasks_dir, &id).unwrap_or(false) {
                 self.status_line = Some(format!("Acknowledged attention on {id}"));
                 self.refresh_list();
             }
+            return MouseOutcome::Handled;
+        }
+
+        if m.row >= metrics.board_y && m.row < content_bottom(area) {
+            self.focus_board();
         }
 
         MouseOutcome::Handled
@@ -826,6 +875,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
                         app.task_action_mode = false;
                     } else if app.focused_task.is_some() {
                         app.focused_task = None;
+                    } else if app.focus_area == FocusArea::Board {
+                        app.focus_input();
                     } else {
                         drain_escape_followups()?;
                         break;
@@ -876,10 +927,11 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
 fn parse_status(input: &str) -> Result<tasks::Status> {
     match input {
         "backlog" => Ok(tasks::Status::Backlog),
+        "ready" => Ok(tasks::Status::Ready),
         "in_progress" | "in-progress" | "inprogress" => Ok(tasks::Status::InProgress),
         "stopped" => Ok(tasks::Status::Stopped),
         "done" => Ok(tasks::Status::Done),
-        _ => anyhow::bail!("Invalid status `{input}`. Use backlog|in_progress|stopped|done"),
+        _ => anyhow::bail!("Invalid status `{input}`. Use backlog|ready|in_progress|stopped|done"),
     }
 }
 
@@ -1001,6 +1053,9 @@ fn try_cli_mode() -> Result<bool> {
 const STATUS_BAR_HEIGHT: u16 = 1;
 const HEADER_BG_ROWS: u16 = 4;
 const HEADER_PAD_X: u16 = 1;
+const BOARD_ID_WIDTH: usize = 8;
+const BOARD_DATE_WIDTH: usize = 20;
+const BOARD_DETAILED_WIDTH: usize = 8;
 
 fn content_bottom(area: Rect) -> u16 {
     area.height.saturating_sub(STATUS_BAR_HEIGHT)
@@ -1014,7 +1069,14 @@ fn status_bar_rect(area: Rect) -> Rect {
 fn status_bar_message(app: &App) -> String {
     let mut status_msg = app.status_line.clone().unwrap_or_default();
     if app.task_action_mode {
-        let hint = "Action mode: ←/→ move status, b/i/s/d jump status, enter=edit esc=cancel";
+        let hint = "Action mode: ←/→ move status, b/r/i/s/d jump status, enter=edit esc=cancel";
+        status_msg = if status_msg.is_empty() {
+            hint.to_string()
+        } else {
+            format!("{status_msg} | {hint}")
+        };
+    } else if app.focus_area == FocusArea::Board {
+        let hint = "Board focused: tab switch tabs, ↑/↓ tasks, esc to input";
         status_msg = if status_msg.is_empty() {
             hint.to_string()
         } else {
@@ -1061,8 +1123,14 @@ fn ui(f: &mut Frame, app: &App) {
     render_header_background(f, area);
 
     let y = 1;
+    let input_focused = app.focus_area == FocusArea::Input;
+    let prompt_style = if input_focused {
+        Style::default().bg(Color::Black).fg(Color::White)
+    } else {
+        Style::default().bg(Color::Black).fg(Color::Gray)
+    };
     f.render_widget(
-        Paragraph::new(app.prompt.as_str()).style(Style::default().bg(Color::Black)),
+        Paragraph::new(app.prompt.as_str()).style(prompt_style),
         Rect::new(HEADER_PAD_X, y, prompt_len, 1),
     );
     if area.width > HEADER_PAD_X {
@@ -1072,7 +1140,11 @@ fn ui(f: &mut Frame, app: &App) {
         );
     }
 
-    let input_style = Style::default().bg(Color::Rgb(40, 40, 40));
+    let input_style = if input_focused {
+        Style::default().bg(Color::Rgb(40, 40, 40))
+    } else {
+        Style::default().bg(Color::Rgb(25, 25, 25)).fg(Color::DarkGray)
+    };
     let wrap_width = input_wrap_width(metrics.input_width) as usize;
     let input_lines = wrap_for_input_display(&app.task, wrap_width);
     let input = Paragraph::new(input_lines.join("\n")).style(input_style);
@@ -1104,6 +1176,15 @@ fn ui(f: &mut Frame, app: &App) {
     let tabs_y = metrics.tabs_y;
     let board_y = metrics.board_y;
     let board_height = content_bottom.saturating_sub(board_y);
+    let board_focused = app.focus_area == FocusArea::Board;
+
+    if board_focused && tabs_y < content_bottom {
+        let board_focus_height = (board_y + board_height).saturating_sub(tabs_y);
+        f.render_widget(
+            Paragraph::new("").style(Style::default().bg(Color::Rgb(28, 28, 36))),
+            Rect::new(0, tabs_y, area.width, board_focus_height),
+        );
+    }
 
     let statuses = tasks::Status::ordered();
     let tab_rects = tab_rects(area, tabs_y, &tab_counts);
@@ -1159,8 +1240,14 @@ fn ui(f: &mut Frame, app: &App) {
             "created"
         };
         lines.push(Line::from(format!(
-            "  {:<8} {:<20} {}",
-            "id", date_header, "name"
+            "  {:<id_w$} {:<date_w$} {:<detailed_w$} {}",
+            "id",
+            date_header,
+            "body",
+            "name",
+            id_w = BOARD_ID_WIDTH,
+            date_w = BOARD_DATE_WIDTH,
+            detailed_w = BOARD_DETAILED_WIDTH,
         )));
         lines.push(Line::from(""));
 
@@ -1180,11 +1267,16 @@ fn ui(f: &mut Frame, app: &App) {
             };
 
             let wrapped_title = wrap_for_title_display(&task.frontmatter.title, title_wrap_width(area.width));
+            let detailed = task_detailed_marker(&task.body);
             let first_line = format!(
-                "{prefix}{:<8} {:<20} {}",
+                "{prefix}{:<id_w$} {:<date_w$} {:<detailed_w$} {}",
                 task.frontmatter.id,
                 format_created_date(date_value),
-                wrapped_title.first().cloned().unwrap_or_default()
+                detailed,
+                wrapped_title.first().cloned().unwrap_or_default(),
+                id_w = BOARD_ID_WIDTH,
+                date_w = BOARD_DATE_WIDTH,
+                detailed_w = BOARD_DETAILED_WIDTH,
             );
 
             if is_focused && app.task_action_mode {
@@ -1197,7 +1289,16 @@ fn ui(f: &mut Frame, app: &App) {
             }
 
             for segment in wrapped_title.iter().skip(1) {
-                let continuation = format!("  {:<8} {:<20} {}", "", "", segment);
+                let continuation = format!(
+                    "  {:<id_w$} {:<date_w$} {:<detailed_w$} {}",
+                    "",
+                    "",
+                    "",
+                    segment,
+                    id_w = BOARD_ID_WIDTH,
+                    date_w = BOARD_DATE_WIDTH,
+                    detailed_w = BOARD_DETAILED_WIDTH,
+                );
                 if is_focused && app.task_action_mode {
                     lines.push(Line::styled(
                         continuation,
@@ -1277,7 +1378,7 @@ fn ui(f: &mut Frame, app: &App) {
         let modal = centered_rect(70, 60, area);
         f.render_widget(Clear, modal);
 
-        let status_line = format!("status: {}  (b/i/s/d or ←/→)", form.status.as_header());
+        let status_line = format!("status: {}  (b/r/i/s/d or ←/→)", form.status.as_header());
         let lines = vec![
             Line::from(format!("title: {}", form.title)),
             Line::from(status_line),
@@ -1336,7 +1437,7 @@ fn ui(f: &mut Frame, app: &App) {
             cursor_x.min(area.width.saturating_sub(1)),
             cursor_y.min(max_cursor_y),
         );
-    } else {
+    } else if app.focus_area == FocusArea::Input {
         let cursor_byte = app.task_cursor.min(app.task.len());
         let (cursor_row, cursor_col) = input_cursor_visual_position(&app.task, cursor_byte, wrap_width);
         let cursor_x = input_x + cursor_col as u16;
@@ -1426,7 +1527,8 @@ fn entry_field_text_and_cursor_mut(form: &mut EntryForm) -> (&mut String, &mut u
 
 fn next_status(status: tasks::Status) -> tasks::Status {
     match status {
-        tasks::Status::Backlog => tasks::Status::InProgress,
+        tasks::Status::Backlog => tasks::Status::Ready,
+        tasks::Status::Ready => tasks::Status::InProgress,
         tasks::Status::InProgress => tasks::Status::Stopped,
         tasks::Status::Stopped => tasks::Status::Done,
         tasks::Status::Done => tasks::Status::Backlog,
@@ -1436,7 +1538,8 @@ fn next_status(status: tasks::Status) -> tasks::Status {
 fn prev_status(status: tasks::Status) -> tasks::Status {
     match status {
         tasks::Status::Backlog => tasks::Status::Done,
-        tasks::Status::InProgress => tasks::Status::Backlog,
+        tasks::Status::Ready => tasks::Status::Backlog,
+        tasks::Status::InProgress => tasks::Status::Ready,
         tasks::Status::Stopped => tasks::Status::InProgress,
         tasks::Status::Done => tasks::Status::Stopped,
     }
@@ -1471,14 +1574,33 @@ fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
     }
 }
 
+fn input_rect(_area: Rect, prompt_len: u16, metrics: &UiMetrics) -> Rect {
+    let input_x = HEADER_PAD_X + prompt_len + 1;
+    Rect::new(input_x, 1, metrics.input_width, metrics.input_height)
+}
+
 fn input_wrap_width(input_width: u16) -> u16 {
     input_width.saturating_sub(1).max(1)
 }
 
 fn title_wrap_width(total_width: u16) -> usize {
     let inner_width = total_width.saturating_sub(2);
-    let fixed_columns = 2 + 8 + 1 + 20 + 1;
+    let fixed_columns = 2u16
+        + BOARD_ID_WIDTH as u16
+        + 1
+        + BOARD_DATE_WIDTH as u16
+        + 1
+        + BOARD_DETAILED_WIDTH as u16
+        + 1;
     inner_width.saturating_sub(fixed_columns).max(1) as usize
+}
+
+fn task_detailed_marker(body: &str) -> &'static str {
+    if body.trim().is_empty() {
+        ""
+    } else {
+        "✓"
+    }
 }
 
 fn wrap_for_input_display(task: &str, wrap_width: usize) -> Vec<String> {
@@ -1593,36 +1715,31 @@ fn tab_label(status: tasks::Status, count: usize) -> String {
     format!("   {} ({count})   ", status.as_header())
 }
 
-fn tab_counts(tasks: &[tasks::TaskDocument]) -> [usize; 4] {
-    let mut counts = [0usize; 4];
+fn tab_counts(tasks: &[tasks::TaskDocument]) -> Vec<usize> {
+    let ordered = tasks::Status::ordered();
+    let mut counts = vec![0; ordered.len()];
     for task in tasks {
-        let idx = match task.frontmatter.status {
-            tasks::Status::Backlog => 0,
-            tasks::Status::InProgress => 1,
-            tasks::Status::Stopped => 2,
-            tasks::Status::Done => 3,
-        };
-        counts[idx] += 1;
+        counts[task.frontmatter.status.tab_index()] += 1;
     }
     counts
 }
 
-fn tab_rects(area: Rect, tabs_y: u16, counts: &[usize; 4]) -> [Rect; 4] {
-    let mut rects = [Rect::new(0, tabs_y, 0, 1); 4];
+fn tab_rects(area: Rect, tabs_y: u16, counts: &[usize]) -> Vec<Rect> {
+    let mut rects = Vec::with_capacity(counts.len());
     let mut x = 0u16;
 
     for (idx, status) in tasks::Status::ordered().iter().enumerate() {
         let label = tab_label(*status, counts[idx]);
         let label_width = label.chars().count() as u16;
         let width = label_width.min(area.width.saturating_sub(x));
-        rects[idx] = Rect::new(x, tabs_y, width, 1);
+        rects.push(Rect::new(x, tabs_y, width, 1));
         x = x.saturating_add(width);
     }
 
     rects
 }
 
-fn tab_at_position(area: Rect, tabs_y: u16, counts: &[usize; 4], x: u16, y: u16) -> Option<tasks::Status> {
+fn tab_at_position(area: Rect, tabs_y: u16, counts: &[usize], x: u16, y: u16) -> Option<tasks::Status> {
     if x >= area.width {
         return None;
     }
@@ -1851,6 +1968,13 @@ mod cli_tests {
             },
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn task_detailed_marker_reflects_body_content() {
+        assert_eq!(task_detailed_marker(""), "");
+        assert_eq!(task_detailed_marker("   \n  "), "");
+        assert_eq!(task_detailed_marker("Some notes"), "✓");
     }
 
     #[test]

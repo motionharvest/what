@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Backlog,
+    Ready,
     InProgress,
     Stopped,
     Done,
@@ -21,19 +22,28 @@ impl Status {
     pub fn as_header(self) -> &'static str {
         match self {
             Status::Backlog => "backlog",
+            Status::Ready => "ready",
             Status::InProgress => "in progress",
             Status::Stopped => "stopped",
             Status::Done => "done",
         }
     }
 
-    pub fn ordered() -> [Status; 4] {
+    pub fn ordered() -> [Status; 5] {
         [
             Status::Backlog,
+            Status::Ready,
             Status::InProgress,
             Status::Stopped,
             Status::Done,
         ]
+    }
+
+    pub fn tab_index(self) -> usize {
+        Self::ordered()
+            .iter()
+            .position(|status| *status == self)
+            .expect("status must exist in ordered list")
     }
 }
 
