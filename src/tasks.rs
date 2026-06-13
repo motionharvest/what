@@ -139,6 +139,16 @@ pub fn load_tasks(tasks_dir: &Path) -> Result<Vec<TaskDocument>> {
 }
 
 pub fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
+    create_task_with_fields(tasks_dir, title, Status::Backlog, Vec::new(), "")
+}
+
+pub fn create_task_with_fields(
+    tasks_dir: &Path,
+    title: &str,
+    status: Status,
+    depends_on: Vec<String>,
+    body: &str,
+) -> Result<TaskDocument> {
     let title = title.trim();
     if title.is_empty() {
         bail!("Task title cannot be empty");
@@ -146,22 +156,27 @@ pub fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
 
     fs::create_dir_all(tasks_dir)?;
 
+    for dep in &depends_on {
+        validate_task_id(dep)?;
+        find_task(tasks_dir, dep)?.ok_or_else(|| anyhow!("Dependency `{dep}` not found"))?;
+    }
+
     let id = generate_unique_id(tasks_dir)?;
     let now = timestamp_string();
     let task = TaskDocument {
         frontmatter: TaskFrontmatter {
             id: id.clone(),
             title: title.to_string(),
-            status: Status::Backlog,
-            depends_on: Vec::new(),
+            status,
+            depends_on,
             created_at: now.clone(),
-            updated_at: now,
-            done_at: None,
+            updated_at: now.clone(),
+            done_at: (status == Status::Done).then_some(now),
             needs_attention: false,
             attention_reason: String::new(),
             attention_from: Vec::new(),
         },
-        body: String::new(),
+        body: body.to_string(),
     };
 
     let serialized = serialize_task_markdown(&task)?;
