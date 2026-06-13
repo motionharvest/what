@@ -81,6 +81,12 @@ enum KeyOutcome {
     EditEntryNotes,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MouseOutcome {
+    Handled,
+    EditTask,
+}
+
 fn preferred_editor() -> String {
     env::var("VISUAL")
         .ok()
@@ -676,28 +682,28 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, m: MouseEvent, area: Rect) {
+    fn handle_mouse(&mut self, m: MouseEvent, area: Rect) -> MouseOutcome {
         let metrics = ui_metrics(area, self.prompt.len(), &self.task);
 
         if self.detail_task_id.is_some() {
             if matches!(m.kind, MouseEventKind::Down(_)) {
                 self.detail_task_id = None;
             }
-            return;
+            return MouseOutcome::Handled;
         }
 
         if self.entry_form.is_some() {
-            return;
+            return MouseOutcome::Handled;
         }
 
         if !matches!(m.kind, MouseEventKind::Down(_)) {
-            return;
+            return MouseOutcome::Handled;
         }
 
         let counts = tab_counts(&self.tasks);
         if let Some(status) = tab_at_position(area, metrics.tabs_y, &counts, m.column, m.row) {
             self.active_tab = status;
-            return;
+            return MouseOutcome::Handled;
         }
 
         if self.blocked_modal.is_some() {
@@ -725,7 +731,7 @@ impl App {
                     dep.status.as_header()
                 ));
             }
-            return;
+            return MouseOutcome::Handled;
         }
 
         if let Some(id) = task_at_position(
@@ -736,13 +742,23 @@ impl App {
             m.column,
             m.row,
         ) {
+            if !self.task.trim().is_empty() {
+                return MouseOutcome::Handled;
+            }
+
+            if self.focused_task.as_deref() == Some(id.as_str()) && self.task_action_mode {
+                return MouseOutcome::EditTask;
+            }
+
             self.focused_task = Some(id.clone());
-            self.task_action_mode = false;
+            self.task_action_mode = true;
             if tasks::acknowledge_attention(self.tasks_dir, &id).unwrap_or(false) {
                 self.status_line = Some(format!("Acknowledged attention on {id}"));
                 self.refresh_list();
             }
         }
+
+        MouseOutcome::Handled
     }
 }
 
@@ -837,7 +853,18 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
                 Event::Paste(text) => app.insert_text(&text),
                 Event::Mouse(m) => {
                     let area = terminal.size()?;
-                    app.handle_mouse(m, area);
+                    match app.handle_mouse(m, area) {
+                        MouseOutcome::EditTask => {
+                            if let Some(id) = app.focused_task.clone() {
+                                with_external_editor(terminal, || {
+                                    let _ = app.open_in_editor(&id);
+                                    Ok(())
+                                })?;
+                                terminal.draw(|f| ui(f, &app))?;
+                            }
+                        }
+                        MouseOutcome::Handled => {}
+                    }
                 }
                 _ => {}
             }
@@ -972,6 +999,8 @@ fn try_cli_mode() -> Result<bool> {
 }
 
 const STATUS_BAR_HEIGHT: u16 = 1;
+const HEADER_BG_ROWS: u16 = 4;
+const HEADER_PAD_X: u16 = 1;
 
 fn content_bottom(area: Rect) -> u16 {
     area.height.saturating_sub(STATUS_BAR_HEIGHT)
@@ -995,6 +1024,18 @@ fn status_bar_message(app: &App) -> String {
     status_msg
 }
 
+fn render_header_background(f: &mut Frame, area: Rect) {
+    let height = HEADER_BG_ROWS.min(area.height);
+    if height == 0 {
+        return;
+    }
+
+    f.render_widget(
+        Paragraph::new("").style(Style::default().bg(Color::Black)),
+        Rect::new(0, 0, area.width, height),
+    );
+}
+
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 {
         return;
@@ -1015,12 +1056,20 @@ fn ui(f: &mut Frame, app: &App) {
     let status = if app.sent_at.is_some() { "✓" } else { " " };
     let prompt_len = app.prompt.len() as u16;
     let metrics = ui_metrics(area, app.prompt.len(), &app.task);
-    let input_x = prompt_len + 1;
+    let input_x = HEADER_PAD_X + prompt_len + 1;
+
+    render_header_background(f, area);
 
     let y = 1;
-    f.render_widget(Paragraph::new(app.prompt.as_str()), Rect::new(0, y, prompt_len, 1));
-    if area.width > 0 {
-        f.render_widget(Paragraph::new(status), Rect::new(area.width.saturating_sub(1), y, 1, 1));
+    f.render_widget(
+        Paragraph::new(app.prompt.as_str()).style(Style::default().bg(Color::Black)),
+        Rect::new(HEADER_PAD_X, y, prompt_len, 1),
+    );
+    if area.width > HEADER_PAD_X {
+        f.render_widget(
+            Paragraph::new(status).style(Style::default().bg(Color::Black)),
+            Rect::new(area.width.saturating_sub(HEADER_PAD_X + 1), y, 1, 1),
+        );
     }
 
     let input_style = Style::default().bg(Color::Rgb(40, 40, 40));
@@ -1035,19 +1084,20 @@ fn ui(f: &mut Frame, app: &App) {
     let hint = if app.entry_form.is_some() {
         "tab to move fields, enter on notes opens nano, F3 submits"
     } else {
-        "enter submit | F2 entry form | enter select task, enter again edit | v details"
+        "enter submit | F2 entry form | enter/click select task, again edit | v details"
     };
     let hint_width = hint.chars().count() as u16;
     let hint_y = y + metrics.input_height;
     if hint_y < content_bottom {
-        let hint_x = area.width.saturating_sub(hint_width);
+        let hint_x = area.width.saturating_sub(HEADER_PAD_X + hint_width);
         f.render_widget(
             Paragraph::new(hint).style(
                 Style::default()
+                    .bg(Color::Black)
                     .fg(Color::Rgb(40, 40, 40))
                     .add_modifier(Modifier::ITALIC),
             ),
-            Rect::new(hint_x, hint_y, hint_width.min(area.width), 1),
+            Rect::new(hint_x, hint_y, hint_width.min(area.width.saturating_sub(HEADER_PAD_X * 2)), 1),
         );
     }
 
@@ -1401,8 +1451,9 @@ struct UiMetrics {
 
 fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
     let prompt_len = prompt_len_chars as u16;
-    let input_x = prompt_len + 1;
-    let input_width = area.width.saturating_sub(input_x).max(1);
+    let content_right = area.width.saturating_sub(HEADER_PAD_X);
+    let input_x = HEADER_PAD_X + prompt_len + 1;
+    let input_width = content_right.saturating_sub(input_x).max(1);
     let wrap_width = input_wrap_width(input_width) as usize;
 
     let needed_lines = wrap_for_input_display(task, wrap_width).len() as u16;
@@ -1597,7 +1648,7 @@ fn task_at_position(
     }
 
     let header_rows = 2;
-    let start_y = board_y + 1 + header_rows;
+    let start_y = board_y + header_rows;
     let mut current_y = start_y;
 
     for task in tasks.iter().filter(|t| t.frontmatter.status == active_tab) {
@@ -1781,6 +1832,56 @@ mod cli_tests {
                 focused_task: false,
             }),
             EnterAction::Submit
+        );
+    }
+
+    fn sample_task(id: &str, title: &str, status: tasks::Status) -> tasks::TaskDocument {
+        tasks::TaskDocument {
+            frontmatter: tasks::TaskFrontmatter {
+                id: id.to_string(),
+                title: title.to_string(),
+                status,
+                depends_on: Vec::new(),
+                created_at: "unix:0".to_string(),
+                updated_at: "unix:0".to_string(),
+                done_at: None,
+                needs_attention: false,
+                attention_reason: String::new(),
+                attention_from: Vec::new(),
+            },
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn task_at_position_aligns_with_rendered_rows() {
+        let area = Rect::new(0, 0, 120, 40);
+        let board_y = 10;
+        let header_rows = 2;
+        let first_task_y = board_y + header_rows;
+        let second_task_y = first_task_y + 1;
+
+        let task_list = vec![
+            sample_task("aaaaaa", "First", tasks::Status::Backlog),
+            sample_task("bbbbbb", "Second", tasks::Status::Backlog),
+            sample_task("cccccc", "Other tab", tasks::Status::Done),
+        ];
+
+        assert_eq!(
+            task_at_position(&task_list, area, board_y, tasks::Status::Backlog, 0, first_task_y),
+            Some("aaaaaa".to_string())
+        );
+        assert_eq!(
+            task_at_position(&task_list, area, board_y, tasks::Status::Backlog, 0, second_task_y),
+            Some("bbbbbb".to_string())
+        );
+        assert_eq!(
+            task_at_position(&task_list, area, board_y, tasks::Status::Backlog, 0, board_y),
+            None
+        );
+        assert_eq!(
+            task_at_position(&task_list, area, board_y, tasks::Status::Backlog, 0, board_y + 1),
+            None
         );
     }
 }
