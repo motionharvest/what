@@ -10,11 +10,7 @@ use std::{
 
 use anyhow::Result;
 use crossterm::{
-    event::{
-        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        ModifierKeyCode, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
-    },
+    event::{self, Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -60,43 +56,87 @@ struct EntryForm {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EnterAction {
     Submit,
-    OpenEntryForm,
     TaskActionMode,
-    OpenDetails,
-    OpenEditor,
 }
 
 struct EnterContext<'a> {
     task: &'a str,
     focused_task: bool,
-    shift: bool,
-    ctrl: bool,
 }
 
 fn enter_action(ctx: EnterContext<'_>) -> EnterAction {
     if !ctx.task.trim().is_empty() {
-        if ctx.shift || ctx.ctrl {
-            EnterAction::OpenEntryForm
-        } else {
-            EnterAction::Submit
-        }
+        EnterAction::Submit
     } else if ctx.focused_task {
-        if ctx.ctrl {
-            EnterAction::OpenEditor
-        } else if ctx.shift {
-            EnterAction::OpenDetails
-        } else {
-            EnterAction::TaskActionMode
-        }
-    } else if ctx.shift || ctx.ctrl {
-        EnterAction::OpenEntryForm
+        EnterAction::TaskActionMode
     } else {
         EnterAction::Submit
     }
 }
 
-fn is_actionable_key(key: &KeyEvent) -> bool {
-    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyOutcome {
+    Handled,
+    EditTask,
+    EditEntryNotes,
+}
+
+fn preferred_editor() -> String {
+    env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "nano".to_string())
+}
+
+fn run_editor_on_path(path: &Path) -> Result<std::process::ExitStatus> {
+    let editor = preferred_editor();
+    let mut parts = editor.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        anyhow::bail!("Invalid EDITOR setting");
+    };
+
+    let mut command = Command::new(cmd);
+    command.args(parts);
+    command.arg(path);
+    Ok(command.status()?)
+}
+
+fn suspend_for_external_editor(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        crossterm::event::DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+    Write::flush(terminal.backend_mut())?;
+    Ok(())
+}
+
+fn resume_after_external_editor(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        crossterm::event::EnableMouseCapture
+    )?;
+    let size = terminal.size()?;
+    terminal.resize(size)?;
+    terminal.clear()?;
+    terminal.hide_cursor()?;
+    drain_pending_input()?;
+    Ok(())
+}
+
+fn with_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    edit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    suspend_for_external_editor(terminal)?;
+    let result = edit();
+    resume_after_external_editor(terminal)?;
+    result
 }
 
 struct App {
@@ -112,8 +152,6 @@ struct App {
     blocked_modal: Option<Vec<BlockedDependency>>,
     detail_task_id: Option<String>,
     entry_form: Option<EntryForm>,
-    shift_held: bool,
-    ctrl_held: bool,
     active_tab: tasks::Status,
 }
 
@@ -140,8 +178,6 @@ impl App {
             blocked_modal: None,
             detail_task_id: None,
             entry_form: None,
-            shift_held: false,
-            ctrl_held: false,
             active_tab: tasks::Status::Backlog,
         };
         app.refresh_list();
@@ -189,7 +225,6 @@ impl App {
             notes_cursor: 0,
             field: EntryField::Title,
         });
-        self.status_line = Some("Entry form opened (tab to move fields)".to_string());
     }
 
     fn submit_entry_form(&mut self) {
@@ -219,20 +254,19 @@ impl App {
         }
     }
 
-    fn handle_entry_form_key(&mut self, key: KeyEvent) {
+    fn handle_entry_form_key(&mut self, key: KeyEvent) -> KeyOutcome {
         if matches!(key.code, KeyCode::Esc) {
             self.entry_form = None;
-            self.status_line = Some("Entry form cancelled".to_string());
-            return;
+            return KeyOutcome::Handled;
         }
 
-        if matches!(key.code, KeyCode::Enter) && self.shift_active(&key) {
+        if matches!(key.code, KeyCode::F(3)) {
             self.submit_entry_form();
-            return;
+            return KeyOutcome::Handled;
         }
 
         let Some(form) = self.entry_form.as_mut() else {
-            return;
+            return KeyOutcome::Handled;
         };
 
         match key.code {
@@ -246,7 +280,7 @@ impl App {
                 if form.field == EntryField::Status {
                     form.status = next_status(form.status);
                 } else if form.field == EntryField::Notes {
-                    self.submit_entry_form();
+                    return KeyOutcome::EditEntryNotes;
                 } else {
                     form.field = next_entry_field(form.field);
                 }
@@ -316,6 +350,38 @@ impl App {
             },
             _ => {}
         }
+        KeyOutcome::Handled
+    }
+
+    fn edit_entry_notes_in_editor(&mut self) -> Result<()> {
+        let Some(form) = self.entry_form.as_mut() else {
+            return Ok(());
+        };
+
+        let mut tmp = env::temp_dir();
+        tmp.push(format!(
+            "backlog-task-create-notes-{:06x}.md",
+            rand::random::<u32>() & 0xFFFFFF
+        ));
+        fs::write(&tmp, &form.notes)?;
+
+        match run_editor_on_path(&tmp) {
+            Ok(status) if status.success() => {
+                let updated = fs::read_to_string(&tmp).unwrap_or_else(|_| form.notes.clone());
+                form.notes = updated;
+                form.notes_cursor = form.notes.len();
+                self.status_line = Some("Updated notes in editor".to_string());
+            }
+            Ok(status) => {
+                self.status_line = Some(format!("Editor exited with status {status}"));
+            }
+            Err(err) => {
+                self.status_line = Some(format!("Failed to launch editor: {err}"));
+            }
+        }
+
+        let _ = fs::remove_file(&tmp);
+        Ok(())
     }
 
     fn tick(&mut self) {
@@ -324,51 +390,19 @@ impl App {
         }
     }
 
-    fn update_modifier_state(&mut self, key: &KeyEvent) {
-        match key.code {
-            KeyCode::Modifier(ModifierKeyCode::LeftShift)
-            | KeyCode::Modifier(ModifierKeyCode::RightShift) => {
-                self.shift_held = key.kind == KeyEventKind::Press;
-            }
-            KeyCode::Modifier(ModifierKeyCode::LeftControl)
-            | KeyCode::Modifier(ModifierKeyCode::RightControl) => {
-                self.ctrl_held = key.kind == KeyEventKind::Press;
-            }
-            _ => {
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    if key.modifiers.contains(KeyModifiers::SHIFT) {
-                        self.shift_held = true;
-                    }
-                    if key.modifiers.contains(KeyModifiers::CONTROL) {
-                        self.ctrl_held = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn shift_active(&self, key: &KeyEvent) -> bool {
-        key.modifiers.contains(KeyModifiers::SHIFT) || self.shift_held
-    }
-
-    fn ctrl_active(&self, key: &KeyEvent) -> bool {
-        key.modifiers.contains(KeyModifiers::CONTROL) || self.ctrl_held
-    }
-
-    fn handle_key(&mut self, key: KeyEvent) -> bool {
+    fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
         if self.detail_task_id.is_some() {
-            return false;
+            return KeyOutcome::Handled;
         }
 
         if self.entry_form.is_some() {
-            self.handle_entry_form_key(key);
-            return false;
+            return self.handle_entry_form_key(key);
         }
 
         if self.task_action_mode {
             match key.code {
                 KeyCode::Enter => {
-                    self.detail_task_id = self.focused_task.clone();
+                    return KeyOutcome::EditTask;
                 }
                 KeyCode::Esc => {
                     self.task_action_mode = false;
@@ -378,18 +412,26 @@ impl App {
                 KeyCode::Char('i') => self.move_focused_task(tasks::Status::InProgress),
                 KeyCode::Char('s') => self.move_focused_task(tasks::Status::Stopped),
                 KeyCode::Char('d') => self.move_focused_task(tasks::Status::Done),
+                KeyCode::Left => self.move_focused_task_by_step(false),
+                KeyCode::Right => self.move_focused_task_by_step(true),
                 KeyCode::Up => self.focus_prev_task(),
                 KeyCode::Down => self.focus_next_task(),
                 _ => {}
             }
-            return false;
+            return KeyOutcome::Handled;
         }
 
         match key.code {
             KeyCode::Char(c) => {
-                self.begin_input_edit();
-                self.task.insert(self.task_cursor, c);
-                self.task_cursor += c.len_utf8();
+                if (c == 'a' || c == 'A') && self.focused_task.is_some() && self.task.is_empty() {
+                    self.task_action_mode = true;
+                } else if (c == 'v' || c == 'V') && self.focused_task.is_some() && self.task.is_empty() {
+                    self.detail_task_id = self.focused_task.clone();
+                } else {
+                    self.begin_input_edit();
+                    self.task.insert(self.task_cursor, c);
+                    self.task_cursor += c.len_utf8();
+                }
             }
             KeyCode::Backspace => {
                 self.begin_input_edit();
@@ -441,19 +483,9 @@ impl App {
             KeyCode::Enter => match enter_action(EnterContext {
                 task: &self.task,
                 focused_task: self.focused_task.is_some(),
-                shift: self.shift_active(&key),
-                ctrl: self.ctrl_active(&key),
             }) {
                 EnterAction::Submit => self.submit(),
-                EnterAction::OpenEntryForm => {
-                    self.begin_input_edit();
-                    self.open_entry_form();
-                }
                 EnterAction::TaskActionMode => self.task_action_mode = true,
-                EnterAction::OpenDetails => {
-                    self.detail_task_id = self.focused_task.clone();
-                }
-                EnterAction::OpenEditor => return true,
             },
             KeyCode::Up => {
                 if self.task.is_empty() {
@@ -467,7 +499,7 @@ impl App {
             }
             _ => {}
         }
-        false
+        KeyOutcome::Handled
     }
 
     fn move_focused_task(&mut self, status: tasks::Status) {
@@ -512,6 +544,28 @@ impl App {
                 self.status_line = Some(msg);
             }
         }
+    }
+
+    fn move_focused_task_by_step(&mut self, forward: bool) {
+        let Some(id) = self.focused_task.clone() else {
+            return;
+        };
+
+        let Some(current) = self
+            .tasks
+            .iter()
+            .find(|t| t.frontmatter.id == id)
+            .map(|t| t.frontmatter.status)
+        else {
+            return;
+        };
+
+        let status = if forward {
+            next_status(current)
+        } else {
+            prev_status(current)
+        };
+        self.move_focused_task(status);
     }
 
     fn delete_focused_task(&mut self) {
@@ -604,23 +658,8 @@ impl App {
 
     fn open_in_editor(&mut self, id: &str) -> bool {
         let path = self.tasks_dir.join(format!("{id}.md"));
-        let editor = env::var("VISUAL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "vi".to_string());
 
-        let mut parts = editor.split_whitespace();
-        let Some(cmd) = parts.next() else {
-            self.status_line = Some("Invalid EDITOR setting".to_string());
-            return false;
-        };
-
-        let mut command = Command::new(cmd);
-        command.args(parts);
-        command.arg(path);
-
-        match command.status() {
+        match run_editor_on_path(&path) {
             Ok(status) if status.success() => {
                 self.refresh_list();
                 self.status_line = Some(format!("Edited {id}"));
@@ -715,49 +754,33 @@ fn main() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
 
-    let supports_keyboard_enhancement = matches!(
-        crossterm::terminal::supports_keyboard_enhancement(),
-        Ok(true)
-    );
-
-    if supports_keyboard_enhancement {
-        execute!(
-            stdout,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            )
-        )?;
-    }
-
     execute!(stdout, EnterAlternateScreen, crossterm::event::EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run(&mut terminal, supports_keyboard_enhancement);
+    let res = run(&mut terminal);
 
-    restore_terminal(&mut terminal, supports_keyboard_enhancement)?;
+    restore_terminal(&mut terminal)?;
     res
 }
 
 fn drain_pending_input() -> Result<()> {
-    while event::poll(Duration::from_millis(0))? {
+    for _ in 0..64 {
+        if !event::poll(Duration::from_millis(0))? {
+            break;
+        }
         let _ = event::read()?;
     }
     Ok(())
 }
 
-fn restore_terminal(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    supports_keyboard_enhancement: bool,
-) -> Result<()> {
+fn drain_escape_followups() -> Result<()> {
     drain_pending_input()?;
+    Ok(())
+}
 
-    if supports_keyboard_enhancement {
-        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
-        drain_pending_input()?;
-    }
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    drain_pending_input()?;
 
     disable_raw_mode()?;
     execute!(
@@ -770,10 +793,7 @@ fn restore_terminal(
     Ok(())
 }
 
-fn run(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    supports_keyboard_enhancement: bool,
-) -> Result<()> {
+fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut app = App::load();
     loop {
         app.tick();
@@ -791,34 +811,27 @@ fn run(
                     } else if app.focused_task.is_some() {
                         app.focused_task = None;
                     } else {
-                        if supports_keyboard_enhancement {
-                            drain_pending_input()?;
-                        }
+                        drain_escape_followups()?;
                         break;
                     }
                 }
                 Event::Key(k) => {
-                    app.update_modifier_state(&k);
-                    if !is_actionable_key(&k) {
-                        continue;
-                    }
-                    let should_edit = app.handle_key(k);
-                    if should_edit {
-                        if let Some(id) = app.focused_task.clone() {
-                            disable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                LeaveAlternateScreen,
-                                crossterm::event::DisableMouseCapture
-                            )?;
-                            let _ = app.open_in_editor(&id);
-                            enable_raw_mode()?;
-                            execute!(
-                                terminal.backend_mut(),
-                                EnterAlternateScreen,
-                                crossterm::event::EnableMouseCapture
-                            )?;
+                    let outcome = app.handle_key(k);
+                    match outcome {
+                        KeyOutcome::EditTask => {
+                            if let Some(id) = app.focused_task.clone() {
+                                with_external_editor(terminal, || {
+                                    let _ = app.open_in_editor(&id);
+                                    Ok(())
+                                })?;
+                                terminal.draw(|f| ui(f, &app))?;
+                            }
                         }
+                        KeyOutcome::EditEntryNotes => {
+                            with_external_editor(terminal, || app.edit_entry_notes_in_editor())?;
+                            terminal.draw(|f| ui(f, &app))?;
+                        }
+                        KeyOutcome::Handled => {}
                     }
                 }
                 Event::Paste(text) => app.insert_text(&text),
@@ -958,8 +971,45 @@ fn try_cli_mode() -> Result<bool> {
     process::exit(0);
 }
 
+const STATUS_BAR_HEIGHT: u16 = 1;
+
+fn content_bottom(area: Rect) -> u16 {
+    area.height.saturating_sub(STATUS_BAR_HEIGHT)
+}
+
+fn status_bar_rect(area: Rect) -> Rect {
+    let y = content_bottom(area);
+    Rect::new(0, y, area.width, area.height.saturating_sub(y))
+}
+
+fn status_bar_message(app: &App) -> String {
+    let mut status_msg = app.status_line.clone().unwrap_or_default();
+    if app.task_action_mode {
+        let hint = "Action mode: ←/→ move status, b/i/s/d jump status, enter=edit esc=cancel";
+        status_msg = if status_msg.is_empty() {
+            hint.to_string()
+        } else {
+            format!("{status_msg} | {hint}")
+        };
+    }
+    status_msg
+}
+
+fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 {
+        return;
+    }
+
+    let status_msg = status_bar_message(app);
+    f.render_widget(
+        Paragraph::new(status_msg).style(Style::default().bg(Color::Black).fg(Color::Gray)),
+        status_bar_rect(area),
+    );
+}
+
 fn ui(f: &mut Frame, app: &App) {
     let area = f.size();
+    let content_bottom = content_bottom(area);
     let tab_counts = tab_counts(&app.tasks);
 
     let status = if app.sent_at.is_some() { "✓" } else { " " };
@@ -983,13 +1033,13 @@ fn ui(f: &mut Frame, app: &App) {
     );
 
     let hint = if app.entry_form.is_some() {
-        "tab to move fields, shift enter (or enter on submit) to submit"
+        "tab to move fields, enter on notes opens nano, F3 submits"
     } else {
-        "enter submit | shift+enter or ctrl+enter or F2 for entry form"
+        "enter submit | F2 entry form | enter select task, enter again edit | v details"
     };
     let hint_width = hint.chars().count() as u16;
     let hint_y = y + metrics.input_height;
-    if hint_y < area.height {
+    if hint_y < content_bottom {
         let hint_x = area.width.saturating_sub(hint_width);
         f.render_widget(
             Paragraph::new(hint).style(
@@ -1001,45 +1051,27 @@ fn ui(f: &mut Frame, app: &App) {
         );
     }
 
-    let divider_y = metrics.divider_y;
-    if divider_y < area.height {
-        let statuses_for_divider = tasks::Status::ordered();
-        let tab_rects_for_divider = tab_rects(area, metrics.tabs_y, &tab_counts);
-
-        if let Some(active_idx) = statuses_for_divider.iter().position(|s| *s == app.active_tab) {
-            let rect = tab_rects_for_divider[active_idx];
-            let start = rect.x.min(area.width) as usize;
-            let end = (rect.x + rect.width).min(area.width) as usize;
-
-            let left = "─".repeat(start);
-            let mid = "▄".repeat(end.saturating_sub(start));
-            let right = "─".repeat((area.width as usize).saturating_sub(end));
-
-            let divider_line = Line::from(vec![
-                Span::styled(left, Style::default().fg(Color::White)),
-                Span::styled(mid, Style::default().fg(Color::Rgb(70, 70, 140))),
-                Span::styled(right, Style::default().fg(Color::White)),
-            ]);
-
-            f.render_widget(
-                Paragraph::new(divider_line),
-                Rect::new(0, divider_y, area.width, 1),
-            );
-        } else {
-            let divider = "─".repeat(area.width as usize);
-            f.render_widget(
-                Paragraph::new(divider).style(Style::default().fg(Color::White)),
-                Rect::new(0, divider_y, area.width, 1),
-            );
-        }
-    }
-
     let tabs_y = metrics.tabs_y;
     let board_y = metrics.board_y;
-    let board_height = area.height.saturating_sub(board_y);
+    let board_height = content_bottom.saturating_sub(board_y);
 
     let statuses = tasks::Status::ordered();
     let tab_rects = tab_rects(area, tabs_y, &tab_counts);
+
+    let tab_cap_y = tabs_y.saturating_sub(1);
+    if tab_cap_y < content_bottom {
+        if let Some(active_idx) = statuses.iter().position(|s| *s == app.active_tab) {
+            let rect = tab_rects[active_idx];
+            if rect.width > 0 {
+                let cap = "▄".repeat(rect.width as usize);
+                f.render_widget(
+                    Paragraph::new(cap).style(Style::default().fg(Color::Rgb(70, 70, 140))),
+                    Rect::new(rect.x, tab_cap_y, rect.width, 1),
+                );
+            }
+        }
+    }
+
     for (idx, status) in statuses.iter().enumerate() {
         let is_active = *status == app.active_tab;
         let label = tab_label(*status, tab_counts[idx]);
@@ -1052,7 +1084,7 @@ fn ui(f: &mut Frame, app: &App) {
     }
 
     let tab_underline_y = tabs_y + 1;
-    if tab_underline_y < area.height {
+    if tab_underline_y < content_bottom {
         let mut underline_chars = vec!['─'; area.width as usize];
         if let Some(active_idx) = statuses.iter().position(|s| *s == app.active_tab) {
             let rect = tab_rects[active_idx];
@@ -1135,23 +1167,6 @@ fn ui(f: &mut Frame, app: &App) {
             Paragraph::new(lines),
             Rect::new(0, board_y, area.width, board_height),
         );
-
-        let mut status_msg = app.status_line.clone().unwrap_or_default();
-        if app.task_action_mode {
-            let hint = "Action mode: b=backlog i=in-progress s=stopped d=done enter=details esc=cancel";
-            status_msg = if status_msg.is_empty() {
-                hint.to_string()
-            } else {
-                format!("{status_msg} | {hint}")
-            };
-        }
-        if !status_msg.is_empty() {
-            let status_rect = Rect::new(0, tabs_y.saturating_sub(1), area.width, 1);
-            f.render_widget(
-                Paragraph::new(status_msg).style(Style::default().fg(Color::White)),
-                status_rect,
-            );
-        }
     }
 
     if let Some(detail_id) = &app.detail_task_id {
@@ -1219,7 +1234,7 @@ fn ui(f: &mut Frame, app: &App) {
             Line::from(format!("depends_on: {}", form.depends_on)),
             Line::from(format!("notes: {}", form.notes)),
             Line::from(""),
-            Line::from("Tab/Shift-Tab move fields, Enter on notes or Shift-Enter submits, Esc cancels"),
+            Line::from("Tab/Shift-Tab move fields, Enter on notes opens nano, F3 submits, Esc cancels"),
         ];
 
         f.render_widget(
@@ -1266,7 +1281,11 @@ fn ui(f: &mut Frame, app: &App) {
         };
         let cursor_x = modal.x + 1 + prefix_len + col;
         let cursor_y = modal.y + 1 + line_idx;
-        f.set_cursor(cursor_x.min(area.width.saturating_sub(1)), cursor_y.min(area.height.saturating_sub(1)));
+        let max_cursor_y = content_bottom.saturating_sub(1);
+        f.set_cursor(
+            cursor_x.min(area.width.saturating_sub(1)),
+            cursor_y.min(max_cursor_y),
+        );
     } else {
         let cursor_byte = app.task_cursor.min(app.task.len());
         let (cursor_row, cursor_col) = input_cursor_visual_position(&app.task, cursor_byte, wrap_width);
@@ -1274,6 +1293,8 @@ fn ui(f: &mut Frame, app: &App) {
         let cursor_y = y + (cursor_row as u16).min(metrics.input_height.saturating_sub(1));
         f.set_cursor(cursor_x, cursor_y);
     }
+
+    render_status_bar(f, area, app);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -1374,7 +1395,6 @@ fn prev_status(status: tasks::Status) -> tasks::Status {
 struct UiMetrics {
     input_width: u16,
     input_height: u16,
-    divider_y: u16,
     tabs_y: u16,
     board_y: u16,
 }
@@ -1389,14 +1409,12 @@ fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
     let input_height = needed_lines.max(1);
 
     let y = 1;
-    let divider_y = y + input_height + 2;
-    let tabs_y = divider_y + 1;
+    let tabs_y = y + input_height + 3;
     let board_y = tabs_y + 2;
 
     UiMetrics {
         input_width,
         input_height,
-        divider_y,
         tabs_y,
         board_y,
     }
@@ -1740,26 +1758,6 @@ mod cli_tests {
             enter_action(EnterContext {
                 task: "buy milk",
                 focused_task: false,
-                shift: false,
-                ctrl: false,
-            }),
-            EnterAction::Submit
-        );
-        assert_eq!(
-            enter_action(EnterContext {
-                task: "buy milk",
-                focused_task: false,
-                shift: true,
-                ctrl: false,
-            }),
-            EnterAction::OpenEntryForm
-        );
-        assert_eq!(
-            enter_action(EnterContext {
-                task: "buy milk",
-                focused_task: true,
-                shift: false,
-                ctrl: false,
             }),
             EnterAction::Submit
         );
@@ -1767,37 +1765,22 @@ mod cli_tests {
             enter_action(EnterContext {
                 task: "buy milk",
                 focused_task: true,
-                shift: true,
-                ctrl: false,
             }),
-            EnterAction::OpenEntryForm
+            EnterAction::Submit
         );
         assert_eq!(
             enter_action(EnterContext {
                 task: "",
                 focused_task: true,
-                shift: false,
-                ctrl: false,
             }),
             EnterAction::TaskActionMode
         );
         assert_eq!(
             enter_action(EnterContext {
                 task: "",
-                focused_task: true,
-                shift: true,
-                ctrl: false,
-            }),
-            EnterAction::OpenDetails
-        );
-        assert_eq!(
-            enter_action(EnterContext {
-                task: "",
                 focused_task: false,
-                shift: true,
-                ctrl: false,
             }),
-            EnterAction::OpenEntryForm
+            EnterAction::Submit
         );
     }
 }
