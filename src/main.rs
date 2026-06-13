@@ -93,12 +93,29 @@ enum FocusArea {
     Board,
 }
 
+fn command_in_path(name: &str) -> bool {
+    if Path::new(name).is_file() {
+        return true;
+    }
+    env::var_os("PATH")
+        .map(|paths| env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+fn default_editor() -> String {
+    if command_in_path("micro") {
+        "micro".to_string()
+    } else {
+        "nano".to_string()
+    }
+}
+
 fn preferred_editor() -> String {
     env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "nano".to_string())
+        .unwrap_or_else(default_editor)
 }
 
 fn run_editor_on_path(path: &Path) -> Result<std::process::ExitStatus> {
@@ -1154,7 +1171,7 @@ fn ui(f: &mut Frame, app: &App) {
     );
 
     let hint = if app.entry_form.is_some() {
-        "tab to move fields, enter on notes opens nano, F3 submits"
+        "tab to move fields, enter on notes opens editor, F3 submits"
     } else {
         "enter submit | F2 entry form | enter/click select task, again edit | v details"
     };
@@ -1385,7 +1402,7 @@ fn ui(f: &mut Frame, app: &App) {
             Line::from(format!("depends_on: {}", form.depends_on)),
             Line::from(format!("notes: {}", form.notes)),
             Line::from(""),
-            Line::from("Tab/Shift-Tab move fields, Enter on notes opens nano, F3 submits, Esc cancels"),
+            Line::from("Tab/Shift-Tab move fields, Enter on notes opens editor, F3 submits, Esc cancels"),
         ];
 
         f.render_widget(
