@@ -1,5 +1,5 @@
 # Local task/workflow state
-.tasks/
+.what/
 .what.json
 
 # Rust build artifacts
