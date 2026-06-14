@@ -1192,8 +1192,7 @@ const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
 const BOARD_BG: Color = Color::Rgb(28, 28, 36);
 const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
 const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
-// Temporary debug colors for tab_seam background.
-const TAB_SEAM_LIST_BG: Color = Color::Red;
+// Temporary debug color for list-tab ▀ background on tab_seam.
 const TAB_SEAM_LIST_TAB_BG: Color = Color::Rgb(255, 165, 0);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
@@ -1258,21 +1257,24 @@ fn tab_seam_cell_char(cell: TabSeamCell) -> char {
     }
 }
 
-fn tab_seam_row_bg(status_focused: bool) -> Color {
+fn tab_seam_row_bg(status_focused: bool, list_focused: bool) -> Color {
     if status_focused {
         BOARD_BG
+    } else if list_focused {
+        LIST_ROW_SELECTED_BG
     } else {
-        TAB_SEAM_LIST_BG
+        BOARD_BG
     }
 }
 
 fn tab_seam_cell_style(
     cell: TabSeamCell,
     status_focused: bool,
+    list_focused: bool,
     list_accent: Color,
     status_accent: Color,
 ) -> Style {
-    let row_bg = tab_seam_row_bg(status_focused);
+    let row_bg = tab_seam_row_bg(status_focused, list_focused);
     match cell {
         TabSeamCell::ListTab => {
             if status_focused {
@@ -1283,19 +1285,15 @@ fn tab_seam_cell_style(
                     .fg(list_accent)
             }
         }
-        TabSeamCell::StatusTab => {
-            if status_focused {
-                Style::default().bg(row_bg).fg(status_accent)
-            } else {
-                Style::default().bg(TAB_SEAM_LIST_BG).fg(status_accent)
-            }
-        }
+        TabSeamCell::StatusTab => Style::default().bg(row_bg).fg(status_accent),
         TabSeamCell::StatusTabUnderList => Style::default()
             .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
             .fg(status_accent),
         TabSeamCell::TabSeamFill => {
             if status_focused {
                 Style::default().bg(row_bg).fg(STATUS_ROW_SELECTED_BG)
+            } else if list_focused {
+                Style::default().bg(row_bg).fg(BOARD_BG)
             } else {
                 Style::default().bg(row_bg).fg(row_bg)
             }
@@ -1308,6 +1306,7 @@ fn tab_seam_line(
     list_rect: Option<Rect>,
     status_rect: Option<Rect>,
     status_focused: bool,
+    list_focused: bool,
     list_accent: Color,
     status_accent: Color,
 ) -> Line<'static> {
@@ -1320,7 +1319,8 @@ fn tab_seam_line(
             let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
             let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
             let cell = tab_seam_cell(in_list, in_status, status_focused);
-            let style = tab_seam_cell_style(cell, status_focused, list_accent, status_accent);
+            let style =
+                tab_seam_cell_style(cell, status_focused, list_focused, list_accent, status_accent);
             let ch = tab_seam_cell_char(cell);
             (ch, style)
         })
@@ -1539,7 +1539,7 @@ fn ui(f: &mut Frame, app: &App) {
 
     let tab_seam_y = list_tabs_y + 1;
     if tab_seam_y < content_bottom {
-        let tab_seam_bg = tab_seam_row_bg(status_row_focused);
+        let tab_seam_bg = tab_seam_row_bg(status_row_focused, list_row_focused);
         f.render_widget(
             Paragraph::new("").style(Style::default().bg(tab_seam_bg)),
             Rect::new(0, tab_seam_y, area.width, 1),
@@ -1559,6 +1559,7 @@ fn ui(f: &mut Frame, app: &App) {
             active_list_rect,
             active_status_rect,
             status_row_focused,
+            list_row_focused,
             list_accent,
             status_accent,
         );
@@ -2433,6 +2434,7 @@ mod cli_tests {
             list_rect,
             status_rect,
             false,
+            true,
             TAB_ACTIVE_BG,
             TAB_SELECTED_INACTIVE_BG,
         );
