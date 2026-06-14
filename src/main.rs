@@ -1383,7 +1383,7 @@ fn ui(f: &mut Frame, app: &App) {
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
     let status_cap_y = status_tabs_y.saturating_sub(1);
-    if status_cap_y < content_bottom && status_cap_y != list_underline_y {
+    if status_cap_y < content_bottom {
         if let Some(active_idx) = statuses.iter().position(|s| *s == app.active_tab) {
             let rect = tab_rects[active_idx];
             if rect.width > 0 {
@@ -1766,7 +1766,7 @@ fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
 
     let y = 1;
     let list_tabs_y = y + input_height + 3;
-    let status_tabs_y = list_tabs_y + 2;
+    let status_tabs_y = list_tabs_y + 3;
     let board_y = status_tabs_y + 2;
 
     UiMetrics {
