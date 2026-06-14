@@ -1196,6 +1196,7 @@ const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
 const TAB_SEAM_LIST_BG: Color = Color::Red;
 const TAB_SEAM_STATUS_BG: Color = Color::Blue;
 const TAB_SEAM_LIST_TAB_BG: Color = Color::Rgb(255, 165, 0);
+const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
 const ENTRY_BG_UNFOCUSED: Color = Color::Rgb(25, 25, 25);
 
@@ -1232,6 +1233,7 @@ fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
 enum TabSeamCell {
     ListTab,
     StatusTab,
+    StatusTabUnderList,
     TabSeamFill,
 }
 
@@ -1239,7 +1241,7 @@ fn tab_seam_cell(in_list: bool, in_status: bool, status_focused: bool) -> TabSea
     match (in_list, in_status) {
         (true, true) => {
             if status_focused {
-                TabSeamCell::StatusTab
+                TabSeamCell::StatusTabUnderList
             } else {
                 TabSeamCell::ListTab
             }
@@ -1253,7 +1255,7 @@ fn tab_seam_cell(in_list: bool, in_status: bool, status_focused: bool) -> TabSea
 fn tab_seam_cell_char(cell: TabSeamCell) -> char {
     match cell {
         TabSeamCell::ListTab => '▀',
-        TabSeamCell::StatusTab | TabSeamCell::TabSeamFill => '▄',
+        TabSeamCell::StatusTab | TabSeamCell::StatusTabUnderList | TabSeamCell::TabSeamFill => '▄',
     }
 }
 
@@ -1282,8 +1284,15 @@ fn tab_seam_cell_style(
                     .fg(list_accent)
             }
         }
-        TabSeamCell::StatusTab => Style::default()
-            .bg(TAB_SEAM_LIST_BG)
+        TabSeamCell::StatusTab => {
+            if status_focused {
+                Style::default().bg(row_bg).fg(status_accent)
+            } else {
+                Style::default().bg(TAB_SEAM_LIST_BG).fg(status_accent)
+            }
+        }
+        TabSeamCell::StatusTabUnderList => Style::default()
+            .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
             .fg(status_accent),
         TabSeamCell::TabSeamFill => Style::default().bg(row_bg).fg(row_bg),
     }
@@ -2443,6 +2452,7 @@ mod cli_tests {
         assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false, false)), '▄');
         assert_eq!(tab_seam_cell(false, false, false), TabSeamCell::TabSeamFill);
         assert_eq!(tab_seam_cell(true, false, true), TabSeamCell::ListTab);
+        assert_eq!(tab_seam_cell(true, true, true), TabSeamCell::StatusTabUnderList);
         assert_eq!(tab_seam_cell(false, true, true), TabSeamCell::StatusTab);
     }
 
