@@ -490,11 +490,15 @@ impl App {
             KeyCode::Left => {
                 if self.focus_area == FocusArea::Input {
                     self.task_cursor = prev_char_boundary(&self.task, self.task_cursor);
+                } else if self.focus_area == FocusArea::Board && !self.task_action_mode {
+                    self.active_tab = prev_status(self.active_tab);
                 }
             }
             KeyCode::Right => {
                 if self.focus_area == FocusArea::Input {
                     self.task_cursor = next_char_boundary(&self.task, self.task_cursor);
+                } else if self.focus_area == FocusArea::Board && !self.task_action_mode {
+                    self.active_tab = next_status(self.active_tab);
                 }
             }
             KeyCode::Home => {
@@ -1093,7 +1097,7 @@ fn status_bar_message(app: &App) -> String {
             format!("{status_msg} | {hint}")
         };
     } else if app.focus_area == FocusArea::Board {
-        let hint = "Board focused: tab switch tabs, ↑/↓ tasks, esc to input";
+        let hint = "Board focused: tab/←/→ switch tabs, ↑/↓ tasks, esc to input";
         status_msg = if status_msg.is_empty() {
             hint.to_string()
         } else {
