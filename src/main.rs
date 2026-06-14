@@ -1194,7 +1194,6 @@ const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
 const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
 // Temporary debug colors for tab_seam background.
 const TAB_SEAM_LIST_BG: Color = Color::Red;
-const TAB_SEAM_STATUS_BG: Color = Color::Blue;
 const TAB_SEAM_LIST_TAB_BG: Color = Color::Rgb(255, 165, 0);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
@@ -1261,7 +1260,7 @@ fn tab_seam_cell_char(cell: TabSeamCell) -> char {
 
 fn tab_seam_row_bg(status_focused: bool) -> Color {
     if status_focused {
-        TAB_SEAM_STATUS_BG
+        BOARD_BG
     } else {
         TAB_SEAM_LIST_BG
     }
@@ -1277,7 +1276,7 @@ fn tab_seam_cell_style(
     match cell {
         TabSeamCell::ListTab => {
             if status_focused {
-                Style::default().bg(BOARD_BG).fg(list_accent)
+                Style::default().bg(STATUS_ROW_SELECTED_BG).fg(list_accent)
             } else {
                 Style::default()
                     .bg(TAB_SEAM_LIST_TAB_BG)
