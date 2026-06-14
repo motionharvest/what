@@ -1294,7 +1294,13 @@ fn tab_seam_cell_style(
         TabSeamCell::StatusTabUnderList => Style::default()
             .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
             .fg(status_accent),
-        TabSeamCell::TabSeamFill => Style::default().bg(row_bg).fg(row_bg),
+        TabSeamCell::TabSeamFill => {
+            if status_focused {
+                Style::default().bg(row_bg).fg(STATUS_ROW_SELECTED_BG)
+            } else {
+                Style::default().bg(row_bg).fg(row_bg)
+            }
+        }
     }
 }
 
