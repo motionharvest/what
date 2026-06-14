@@ -1484,8 +1484,8 @@ fn ui(f: &mut Frame, app: &App) {
         );
 
         if app.focus_level == FocusLevel::Lists {
-            let list_section_y = list_tabs_y.saturating_sub(1);
-            let list_section_h = 3.min(content_bottom.saturating_sub(list_section_y));
+            let list_section_y = list_tabs_y;
+            let list_section_h = 2.min(content_bottom.saturating_sub(list_section_y));
             if list_section_h > 0 {
                 f.render_widget(
                     Paragraph::new("").style(Style::default().bg(LIST_ROW_SELECTED_BG)),
