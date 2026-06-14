@@ -1225,54 +1225,44 @@ fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SharedBorderCell {
+enum TabSeamCell {
     ListTab,
     StatusTab,
-    StatusFill,
+    TabSeamFill,
 }
 
-fn shared_border_cell(in_list: bool, in_status: bool, status_focused: bool) -> SharedBorderCell {
+fn tab_seam_cell(in_list: bool, in_status: bool, status_focused: bool) -> TabSeamCell {
     match (in_list, in_status) {
         (true, true) => {
             if status_focused {
-                SharedBorderCell::StatusTab
+                TabSeamCell::StatusTab
             } else {
-                SharedBorderCell::ListTab
+                TabSeamCell::ListTab
             }
         }
-        (false, true) => SharedBorderCell::StatusTab,
-        (true, false) => {
-            if status_focused {
-                SharedBorderCell::StatusFill
-            } else {
-                SharedBorderCell::ListTab
-            }
-        }
-        (false, false) => SharedBorderCell::StatusFill,
+        (false, true) => TabSeamCell::StatusTab,
+        (true, false) => TabSeamCell::ListTab,
+        (false, false) => TabSeamCell::TabSeamFill,
     }
 }
 
-fn shared_border_cell_char(cell: SharedBorderCell) -> char {
+fn tab_seam_cell_char(cell: TabSeamCell) -> char {
     match cell {
-        SharedBorderCell::ListTab => '▀',
-        SharedBorderCell::StatusTab | SharedBorderCell::StatusFill => '▄',
+        TabSeamCell::ListTab => '▀',
+        TabSeamCell::StatusTab | TabSeamCell::TabSeamFill => '▄',
     }
 }
 
-fn shared_border_cell_style(
-    cell: SharedBorderCell,
-    list_accent: Color,
-    status_accent: Color,
-) -> Style {
+fn tab_seam_cell_style(cell: TabSeamCell, list_accent: Color, status_accent: Color) -> Style {
     let list_bg = Style::default().bg(LIST_ROW_SELECTED_BG);
     match cell {
-        SharedBorderCell::ListTab => list_bg.fg(list_accent),
-        SharedBorderCell::StatusTab => list_bg.fg(status_accent),
-        SharedBorderCell::StatusFill => list_bg.fg(LIST_ROW_SELECTED_BG),
+        TabSeamCell::ListTab => list_bg.fg(list_accent),
+        TabSeamCell::StatusTab => list_bg.fg(status_accent),
+        TabSeamCell::TabSeamFill => list_bg.fg(LIST_ROW_SELECTED_BG),
     }
 }
 
-fn shared_border_line(
+fn tab_seam_line(
     area_width: u16,
     list_rect: Option<Rect>,
     status_rect: Option<Rect>,
@@ -1284,11 +1274,11 @@ fn shared_border_line(
     let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
     let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
 
-    let cells: Vec<SharedBorderCell> = (0..width)
+    let cells: Vec<TabSeamCell> = (0..width)
         .map(|i| {
             let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
             let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
-            shared_border_cell(in_list, in_status, status_focused)
+            tab_seam_cell(in_list, in_status, status_focused)
         })
         .collect();
 
@@ -1296,12 +1286,12 @@ fn shared_border_line(
     let mut idx = 0;
     while idx < cells.len() {
         let cell = cells[idx];
-        let style = shared_border_cell_style(cell, list_accent, status_accent);
-        let ch = shared_border_cell_char(cell);
+        let style = tab_seam_cell_style(cell, list_accent, status_accent);
+        let ch = tab_seam_cell_char(cell);
         let mut end = idx + 1;
         while end < cells.len()
             && cells[end] == cell
-            && shared_border_cell_style(cells[end], list_accent, status_accent) == style
+            && tab_seam_cell_style(cells[end], list_accent, status_accent) == style
         {
             end += 1;
         }
@@ -1508,11 +1498,11 @@ fn ui(f: &mut Frame, app: &App) {
     let status_accent = tab_accent_color(status_row_focused);
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
-    let shared_border_y = list_tabs_y + 1;
-    if shared_border_y < content_bottom {
+    let tab_seam_y = list_tabs_y + 1;
+    if tab_seam_y < content_bottom {
         f.render_widget(
             Paragraph::new("").style(Style::default().bg(LIST_ROW_SELECTED_BG)),
-            Rect::new(0, shared_border_y, area.width, 1),
+            Rect::new(0, tab_seam_y, area.width, 1),
         );
 
         let active_list_rect = app
@@ -1524,7 +1514,7 @@ fn ui(f: &mut Frame, app: &App) {
             .iter()
             .position(|s| *s == app.active_tab)
             .map(|idx| tab_rects[idx]);
-        let border_line = shared_border_line(
+        let seam_line = tab_seam_line(
             area.width,
             active_list_rect,
             active_status_rect,
@@ -1533,8 +1523,8 @@ fn ui(f: &mut Frame, app: &App) {
             status_accent,
         );
         f.render_widget(
-            Paragraph::new(border_line),
-            Rect::new(0, shared_border_y, area.width, 1),
+            Paragraph::new(seam_line),
+            Rect::new(0, tab_seam_y, area.width, 1),
         );
     }
 
@@ -2395,33 +2385,16 @@ mod cli_tests {
     }
 
     #[test]
-    fn shared_border_cell_handles_overlap_and_focus() {
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(true, true, true)),
-            '▄'
-        );
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(true, true, false)),
-            '▀'
-        );
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(false, true, false)),
-            '▄'
-        );
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(true, false, false)),
-            '▀'
-        );
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(true, false, true)),
-            '▄'
-        );
-        assert_eq!(
-            shared_border_cell_char(shared_border_cell(false, false, false)),
-            '▄'
-        );
-        assert_eq!(shared_border_cell(false, false, false), SharedBorderCell::StatusFill);
-        assert_eq!(shared_border_cell(false, true, true), SharedBorderCell::StatusTab);
+    fn tab_seam_cell_handles_overlap_and_focus() {
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, true)), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false)), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, true, false)), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, false)), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, true)), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false, false)), '▄');
+        assert_eq!(tab_seam_cell(false, false, false), TabSeamCell::TabSeamFill);
+        assert_eq!(tab_seam_cell(true, false, true), TabSeamCell::ListTab);
+        assert_eq!(tab_seam_cell(false, true, true), TabSeamCell::StatusTab);
     }
 
     #[test]
