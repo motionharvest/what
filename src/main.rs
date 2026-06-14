@@ -1268,7 +1268,7 @@ fn shared_border_cell_style(
     match cell {
         SharedBorderCell::ListTab => list_bg.fg(list_accent),
         SharedBorderCell::StatusTab => list_bg.fg(status_accent),
-        SharedBorderCell::StatusFill => list_bg.fg(BOARD_BG),
+        SharedBorderCell::StatusFill => list_bg.fg(LIST_ROW_SELECTED_BG),
     }
 }
 
