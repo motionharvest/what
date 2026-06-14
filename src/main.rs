@@ -1211,6 +1211,91 @@ fn active_tab_style(row_focused: bool) -> Style {
     }
 }
 
+fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
+    if rect.width == 0 {
+        return None;
+    }
+    let start = rect.x.min(area_width) as usize;
+    let end = (rect.x.saturating_add(rect.width)).min(area_width) as usize;
+    if start >= end {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+fn shared_border_char(in_list: bool, in_status: bool, status_focused: bool) -> char {
+    match (in_list, in_status) {
+        (true, true) => {
+            if status_focused {
+                '▄'
+            } else {
+                '▀'
+            }
+        }
+        (false, true) => '▄',
+        (true, false) => {
+            if status_focused {
+                '─'
+            } else {
+                '▀'
+            }
+        }
+        (false, false) => '─',
+    }
+}
+
+fn shared_border_char_style(ch: char, list_accent: Color, status_accent: Color) -> Style {
+    match ch {
+        '▀' => Style::default().fg(list_accent),
+        '▄' => Style::default().fg(status_accent),
+        _ => Style::default().fg(list_accent),
+    }
+}
+
+fn shared_border_line(
+    area_width: u16,
+    list_rect: Option<Rect>,
+    status_rect: Option<Rect>,
+    status_focused: bool,
+    list_accent: Color,
+    status_accent: Color,
+) -> Line<'static> {
+    let width = area_width as usize;
+    let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
+    let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
+
+    let mut chars = Vec::with_capacity(width);
+    for i in 0..width {
+        let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
+        let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
+        chars.push(shared_border_char(
+            in_list,
+            in_status,
+            status_focused,
+        ));
+    }
+
+    let mut spans = Vec::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        let style = shared_border_char_style(ch, list_accent, status_accent);
+        let mut end = idx + 1;
+        while end < chars.len()
+            && chars[end] == ch
+            && shared_border_char_style(chars[end], list_accent, status_accent) == style
+        {
+            end += 1;
+        }
+        let segment: String = chars[idx..end].iter().collect();
+        spans.push(Span::styled(segment, style));
+        idx = end;
+    }
+
+    Line::from(spans)
+}
+
 fn content_bottom(area: Rect) -> u16 {
     area.height.saturating_sub(STATUS_BAR_HEIGHT)
 }
@@ -1401,45 +1486,34 @@ fn ui(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new(label).style(style), list_tab_rects[idx]);
     }
 
-    let list_underline_y = list_tabs_y + 1;
-    if list_underline_y < content_bottom {
-        let mut underline_chars = vec!['─'; area.width as usize];
-        if let Some(active_idx) = app
-            .lists
-            .iter()
-            .position(|entry| entry.display_name == app.active_list)
-        {
-            let rect = list_tab_rects[active_idx];
-            let start = rect.x.min(area.width) as usize;
-            let end = (rect.x + rect.width).min(area.width) as usize;
-            for ch in underline_chars.iter_mut().take(end).skip(start) {
-                *ch = '▀';
-            }
-        }
-        let underline: String = underline_chars.into_iter().collect();
-        f.render_widget(
-            Paragraph::new(underline).style(Style::default().fg(list_accent)),
-            Rect::new(0, list_underline_y, area.width, 1),
-        );
-    }
-
     let statuses = tasks::Status::ordered();
     let status_row_focused = app.focus_level == FocusLevel::Status;
     let status_accent = tab_accent_color(status_row_focused);
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
-    let status_cap_y = status_tabs_y.saturating_sub(1);
-    if status_cap_y < content_bottom {
-        if let Some(active_idx) = statuses.iter().position(|s| *s == app.active_tab) {
-            let rect = tab_rects[active_idx];
-            if rect.width > 0 {
-                let cap = "▄".repeat(rect.width as usize);
-                f.render_widget(
-                    Paragraph::new(cap).style(Style::default().fg(status_accent)),
-                    Rect::new(rect.x, status_cap_y, rect.width, 1),
-                );
-            }
-        }
+    let shared_border_y = list_tabs_y + 1;
+    if shared_border_y < content_bottom {
+        let active_list_rect = app
+            .lists
+            .iter()
+            .position(|entry| entry.display_name == app.active_list)
+            .map(|idx| list_tab_rects[idx]);
+        let active_status_rect = statuses
+            .iter()
+            .position(|s| *s == app.active_tab)
+            .map(|idx| tab_rects[idx]);
+        let border_line = shared_border_line(
+            area.width,
+            active_list_rect,
+            active_status_rect,
+            status_row_focused,
+            list_accent,
+            status_accent,
+        );
+        f.render_widget(
+            Paragraph::new(border_line),
+            Rect::new(0, shared_border_y, area.width, 1),
+        );
     }
 
     for (idx, status) in statuses.iter().enumerate() {
@@ -1810,7 +1884,7 @@ fn ui_metrics(area: Rect, prompt_len_chars: usize, task: &str) -> UiMetrics {
 
     let y = 1;
     let list_tabs_y = y + input_height + 3;
-    let status_tabs_y = list_tabs_y + 3;
+    let status_tabs_y = list_tabs_y + 2;
     let board_y = status_tabs_y + 2;
 
     UiMetrics {
@@ -2296,6 +2370,17 @@ mod cli_tests {
             },
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn shared_border_char_handles_overlap_and_focus() {
+        assert_eq!(shared_border_char(true, true, true), '▄');
+        assert_eq!(shared_border_char(true, true, false), '▀');
+        assert_eq!(shared_border_char(false, true, false), '▄');
+        assert_eq!(shared_border_char(false, true, true), '▄');
+        assert_eq!(shared_border_char(true, false, false), '▀');
+        assert_eq!(shared_border_char(true, false, true), '─');
+        assert_eq!(shared_border_char(false, false, false), '─');
     }
 
     #[test]
