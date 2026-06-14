@@ -1300,34 +1300,23 @@ fn tab_seam_line(
     let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
     let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
 
-    let cells: Vec<TabSeamCell> = (0..width)
+    let glyphs: Vec<(char, Style)> = (0..width)
         .map(|i| {
             let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
             let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
-            tab_seam_cell(in_list, in_status, status_focused)
+            let cell = tab_seam_cell(in_list, in_status, status_focused);
+            let style = tab_seam_cell_style(cell, status_focused, list_accent, status_accent);
+            let ch = tab_seam_cell_char(cell, status_focused).unwrap_or(' ');
+            (ch, style)
         })
         .collect();
 
     let mut spans = Vec::new();
     let mut idx = 0;
-    while idx < cells.len() {
-        let cell = cells[idx];
-        let Some(ch) = tab_seam_cell_char(cell, status_focused) else {
-            idx += 1;
-            continue;
-        };
-        let style = tab_seam_cell_style(cell, status_focused, list_accent, status_accent);
+    while idx < glyphs.len() {
+        let (ch, style) = glyphs[idx];
         let mut end = idx + 1;
-        while end < cells.len() {
-            if cells[end] != cell {
-                break;
-            }
-            if tab_seam_cell_char(cells[end], status_focused).is_none() {
-                break;
-            }
-            if tab_seam_cell_style(cells[end], status_focused, list_accent, status_accent) != style {
-                break;
-            }
+        while end < glyphs.len() && glyphs[end] == (ch, style) {
             end += 1;
         }
         let segment: String = std::iter::repeat_n(ch, end - idx).collect();
@@ -2422,6 +2411,29 @@ mod cli_tests {
             },
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn tab_seam_line_preserves_horizontal_positions() {
+        let list_rect = Some(Rect::new(90, 5, 10, 1));
+        let status_rect = Some(Rect::new(0, 7, 12, 1));
+        let line = tab_seam_line(
+            120,
+            list_rect,
+            status_rect,
+            false,
+            TAB_ACTIVE_BG,
+            TAB_SELECTED_INACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().count(), 120);
+        assert_eq!(text.chars().nth(0), Some('▄'));
+        assert_eq!(text.chars().nth(11), Some('▄'));
+        assert_eq!(text.chars().nth(12), Some(' '));
+        assert_eq!(text.chars().nth(90), Some('▀'));
+        assert_eq!(text.chars().nth(99), Some('▀'));
+        assert_eq!(text.chars().nth(100), Some(' '));
     }
 
     #[test]
