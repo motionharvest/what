@@ -5,10 +5,12 @@ use std::{
     io::{self, Stdout, Write},
     path::Path,
     process::{self, Command},
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
     execute,
@@ -244,6 +246,23 @@ impl App {
             Err(err) => {
                 self.tasks.clear();
                 self.status_line = Some(format!("Failed to load tasks: {err}"));
+            }
+        }
+    }
+
+    fn reconcile_focus_after_external_change(&mut self) {
+        let task_exists = |id: &str| self.tasks.iter().any(|t| t.frontmatter.id == id);
+
+        if let Some(id) = &self.focused_task {
+            if !task_exists(id) {
+                self.focused_task = None;
+                self.task_action_mode = false;
+            }
+        }
+
+        if let Some(id) = &self.detail_task_id {
+            if !task_exists(id) {
+                self.detail_task_id = None;
             }
         }
     }
@@ -973,6 +992,62 @@ fn drain_escape_followups() -> Result<()> {
     Ok(())
 }
 
+const FILE_WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+struct WhatDirWatcher {
+    _watcher: RecommendedWatcher,
+    rx: Receiver<notify::Result<notify::Event>>,
+    pending: bool,
+    last_event: Option<Instant>,
+}
+
+impl WhatDirWatcher {
+    fn new(tasks_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(tasks_dir).with_context(|| {
+            format!("Failed to create task directory {}", tasks_dir.display())
+        })?;
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.send(res);
+            },
+            Config::default(),
+        )
+        .context("Failed to create filesystem watcher")?;
+        watcher
+            .watch(tasks_dir, RecursiveMode::Recursive)
+            .with_context(|| format!("Failed to watch task directory {}", tasks_dir.display()))?;
+
+        Ok(Self {
+            _watcher: watcher,
+            rx,
+            pending: false,
+            last_event: None,
+        })
+    }
+
+    fn ingest_events(&mut self) {
+        while let Ok(res) = self.rx.try_recv() {
+            if res.is_ok() {
+                self.pending = true;
+                self.last_event = Some(Instant::now());
+            }
+        }
+    }
+
+    fn should_refresh(&self) -> bool {
+        self.pending
+            && self
+                .last_event
+                .is_some_and(|t| t.elapsed() >= FILE_WATCH_DEBOUNCE)
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+}
+
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     drain_pending_input()?;
 
@@ -989,8 +1064,15 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut app = App::load();
+    let mut dir_watcher = WhatDirWatcher::new(app.tasks_dir)?;
     loop {
         app.tick();
+        dir_watcher.ingest_events();
+        if dir_watcher.should_refresh() {
+            app.refresh_list();
+            app.reconcile_focus_after_external_change();
+            dir_watcher.clear_pending();
+        }
         terminal.draw(|f| ui(f, &app))?;
 
         if event::poll(Duration::from_millis(50))? {
@@ -1064,6 +1146,38 @@ fn parse_status(input: &str) -> Result<tasks::Status> {
         "done" => Ok(tasks::Status::Done),
         _ => anyhow::bail!("Invalid status `{input}`. Use backlog|ready|in_progress|stopped|done"),
     }
+}
+
+fn cli_help_text() -> &'static str {
+    r#"what - task board TUI and CLI
+
+Usage:
+  what                         Open the interactive board
+  what help                    Show this help
+  what task <command> ...      Manage tasks from the shell
+
+Task commands:
+  add <title...>               Create a task (default list: Inbox)
+  list [--json]                List tasks grouped by status, or as JSON
+  show <id>                    Print full task markdown
+  move <id> <status>           Change task status
+  deps add <id> <dep_id>       Require dep_id to be done before id can start
+  deps rm <id> <dep_id>        Remove a dependency
+  delete <id>                  Delete a task
+
+Statuses (for move):
+  backlog, ready, in_progress, stopped, done
+
+Examples:
+  what task add Buy milk
+  what task list --json
+  what task show a3f9c1
+  what task move a3f9c1 ready
+  what task deps add a3f9c1 b1c2d3
+  what task delete a3f9c1
+
+Tasks live as markdown files in .what/
+"#
 }
 
 fn run_task_cli(args: &[String], tasks_dir: &Path) -> Result<String> {
@@ -1172,13 +1286,30 @@ fn run_task_cli(args: &[String], tasks_dir: &Path) -> Result<String> {
 
 fn try_cli_mode() -> Result<bool> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("task") {
+    if args.is_empty() {
         return Ok(false);
     }
 
-    let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
-    print!("{output}");
-    process::exit(0);
+    match args[0].as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{}", cli_help_text());
+            process::exit(0);
+        }
+        "task" => {
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("help") | Some("--help") | Some("-h")
+            ) {
+                print!("{}", cli_help_text());
+                process::exit(0);
+            }
+
+            let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
+            print!("{output}");
+            process::exit(0);
+        }
+        cmd => anyhow::bail!("Unknown command `{cmd}`. Run `what help` for usage."),
+    }
 }
 
 const STATUS_BAR_HEIGHT: u16 = 1;
@@ -1192,9 +1323,6 @@ const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
 const BOARD_BG: Color = Color::Rgb(28, 28, 36);
 const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
 const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
-// Temporary debug colors for tab_seam background.
-const TAB_SEAM_LIST_BG: Color = Color::Red;
-const TAB_SEAM_LIST_TAB_BG: Color = Color::Rgb(255, 165, 0);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
 const ENTRY_BG_UNFOCUSED: Color = Color::Rgb(25, 25, 25);
@@ -1231,73 +1359,93 @@ fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabSeamCell {
     ListTab,
+    ListTabOverStatus,
     StatusTab,
     StatusTabUnderList,
     TabSeamFill,
 }
 
-fn tab_seam_cell(in_list: bool, in_status: bool, status_focused: bool) -> TabSeamCell {
+fn tab_seam_cell(
+    in_list: bool,
+    in_status: bool,
+    status_focused: bool,
+    list_focused: bool,
+) -> TabSeamCell {
     match (in_list, in_status) {
-        (true, true) => {
-            if status_focused {
-                TabSeamCell::StatusTabUnderList
-            } else {
-                TabSeamCell::ListTab
-            }
-        }
+        (true, true) if status_focused || list_focused => TabSeamCell::StatusTabUnderList,
+        (true, true) => TabSeamCell::ListTabOverStatus,
         (false, true) => TabSeamCell::StatusTab,
         (true, false) => TabSeamCell::ListTab,
         (false, false) => TabSeamCell::TabSeamFill,
     }
 }
 
-fn tab_seam_cell_char(cell: TabSeamCell) -> char {
+fn tab_seam_cell_char(cell: TabSeamCell, entry_focused: bool) -> char {
     match cell {
-        TabSeamCell::ListTab => '▀',
-        TabSeamCell::StatusTab | TabSeamCell::StatusTabUnderList | TabSeamCell::TabSeamFill => '▄',
+        TabSeamCell::ListTab | TabSeamCell::ListTabOverStatus => '▀',
+        TabSeamCell::StatusTab | TabSeamCell::StatusTabUnderList => '▄',
+        TabSeamCell::TabSeamFill if entry_focused => ' ',
+        TabSeamCell::TabSeamFill => '▄',
     }
 }
 
-fn tab_seam_row_bg(status_focused: bool) -> Color {
+fn tab_seam_row_bg(status_focused: bool, list_focused: bool) -> Option<Color> {
     if status_focused {
-        BOARD_BG
+        Some(BOARD_BG)
+    } else if list_focused {
+        Some(LIST_ROW_SELECTED_BG)
     } else {
-        TAB_SEAM_LIST_BG
+        None
     }
 }
 
 fn tab_seam_cell_style(
     cell: TabSeamCell,
     status_focused: bool,
+    list_focused: bool,
     list_accent: Color,
     status_accent: Color,
 ) -> Style {
-    let row_bg = tab_seam_row_bg(status_focused);
+    let entry_focused = !status_focused && !list_focused;
+    let row_bg = tab_seam_row_bg(status_focused, list_focused);
     match cell {
         TabSeamCell::ListTab => {
             if status_focused {
                 Style::default().bg(STATUS_ROW_SELECTED_BG).fg(list_accent)
+            } else if entry_focused {
+                Style::default().fg(list_accent)
+            } else {
+                Style::default().bg(BOARD_BG).fg(list_accent)
+            }
+        }
+        TabSeamCell::ListTabOverStatus => Style::default()
+            .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
+            .fg(TAB_SEAM_STATUS_UNDER_LIST_BG),
+        TabSeamCell::StatusTab => {
+            if entry_focused {
+                Style::default().fg(status_accent)
+            } else {
+                Style::default().bg(row_bg.unwrap()).fg(status_accent)
+            }
+        }
+        TabSeamCell::StatusTabUnderList => {
+            if status_focused {
+                Style::default()
+                    .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
+                    .fg(status_accent)
             } else {
                 Style::default()
-                    .bg(TAB_SEAM_LIST_TAB_BG)
-                    .fg(list_accent)
+                    .bg(list_accent)
+                    .fg(TAB_SEAM_STATUS_UNDER_LIST_BG)
             }
         }
-        TabSeamCell::StatusTab => {
-            if status_focused {
-                Style::default().bg(row_bg).fg(status_accent)
-            } else {
-                Style::default().bg(TAB_SEAM_LIST_BG).fg(status_accent)
-            }
-        }
-        TabSeamCell::StatusTabUnderList => Style::default()
-            .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
-            .fg(status_accent),
         TabSeamCell::TabSeamFill => {
             if status_focused {
-                Style::default().bg(row_bg).fg(STATUS_ROW_SELECTED_BG)
+                Style::default().bg(row_bg.unwrap()).fg(STATUS_ROW_SELECTED_BG)
+            } else if list_focused {
+                Style::default().bg(row_bg.unwrap()).fg(BOARD_BG)
             } else {
-                Style::default().bg(row_bg).fg(row_bg)
+                Style::default()
             }
         }
     }
@@ -1308,10 +1456,12 @@ fn tab_seam_line(
     list_rect: Option<Rect>,
     status_rect: Option<Rect>,
     status_focused: bool,
+    list_focused: bool,
     list_accent: Color,
     status_accent: Color,
 ) -> Line<'static> {
     let width = area_width as usize;
+    let entry_focused = !status_focused && !list_focused;
     let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
     let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
 
@@ -1319,9 +1469,10 @@ fn tab_seam_line(
         .map(|i| {
             let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
             let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
-            let cell = tab_seam_cell(in_list, in_status, status_focused);
-            let style = tab_seam_cell_style(cell, status_focused, list_accent, status_accent);
-            let ch = tab_seam_cell_char(cell);
+            let cell = tab_seam_cell(in_list, in_status, status_focused, list_focused);
+            let style =
+                tab_seam_cell_style(cell, status_focused, list_focused, list_accent, status_accent);
+            let ch = tab_seam_cell_char(cell, entry_focused);
             (ch, style)
         })
         .collect();
@@ -1480,8 +1631,8 @@ fn ui(f: &mut Frame, app: &App) {
         );
 
         if app.focus_level == FocusLevel::Lists {
-            let list_section_y = list_tabs_y.saturating_sub(1);
-            let list_section_h = 3.min(content_bottom.saturating_sub(list_section_y));
+            let list_section_y = list_tabs_y;
+            let list_section_h = 2.min(content_bottom.saturating_sub(list_section_y));
             if list_section_h > 0 {
                 f.render_widget(
                     Paragraph::new("").style(Style::default().bg(LIST_ROW_SELECTED_BG)),
@@ -1539,11 +1690,12 @@ fn ui(f: &mut Frame, app: &App) {
 
     let tab_seam_y = list_tabs_y + 1;
     if tab_seam_y < content_bottom {
-        let tab_seam_bg = tab_seam_row_bg(status_row_focused);
-        f.render_widget(
-            Paragraph::new("").style(Style::default().bg(tab_seam_bg)),
-            Rect::new(0, tab_seam_y, area.width, 1),
-        );
+        if let Some(tab_seam_bg) = tab_seam_row_bg(status_row_focused, list_row_focused) {
+            f.render_widget(
+                Paragraph::new("").style(Style::default().bg(tab_seam_bg)),
+                Rect::new(0, tab_seam_y, area.width, 1),
+            );
+        }
 
         let active_list_rect = app
             .lists
@@ -1559,6 +1711,7 @@ fn ui(f: &mut Frame, app: &App) {
             active_list_rect,
             active_status_rect,
             status_row_focused,
+            list_row_focused,
             list_accent,
             status_accent,
         );
@@ -2352,6 +2505,18 @@ mod cli_tests {
     }
 
     #[test]
+    fn cli_help_includes_commands() {
+        let help = cli_help_text();
+        assert!(help.contains("what task add"));
+        assert!(help.contains("what task list"));
+        assert!(help.contains("what task show"));
+        assert!(help.contains("what task move"));
+        assert!(help.contains("what task deps"));
+        assert!(help.contains("what task delete"));
+        assert!(help.contains("in_progress"));
+    }
+
+    #[test]
     fn cli_usage_errors() {
         let dir = temp_tasks_dir();
         assert!(run_task_cli(&[], &dir).is_err());
@@ -2433,6 +2598,7 @@ mod cli_tests {
             list_rect,
             status_rect,
             false,
+            true,
             TAB_ACTIVE_BG,
             TAB_SELECTED_INACTIVE_BG,
         );
@@ -2449,16 +2615,19 @@ mod cli_tests {
 
     #[test]
     fn tab_seam_cell_handles_overlap_and_focus() {
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, true)), '▄');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false)), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, true, false)), '▄');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, false)), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, true)), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false, false)), '▄');
-        assert_eq!(tab_seam_cell(false, false, false), TabSeamCell::TabSeamFill);
-        assert_eq!(tab_seam_cell(true, false, true), TabSeamCell::ListTab);
-        assert_eq!(tab_seam_cell(true, true, true), TabSeamCell::StatusTabUnderList);
-        assert_eq!(tab_seam_cell(false, true, true), TabSeamCell::StatusTab);
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, true, false), false), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false, true), false), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false, false), true), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, true, false, false), true), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, false, false), true), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, true, false), false), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false, false, false), true), ' ');
+        assert_eq!(tab_seam_cell(false, false, false, false), TabSeamCell::TabSeamFill);
+        assert_eq!(tab_seam_cell(true, false, true, false), TabSeamCell::ListTab);
+        assert_eq!(tab_seam_cell(true, true, true, false), TabSeamCell::StatusTabUnderList);
+        assert_eq!(tab_seam_cell(true, true, false, true), TabSeamCell::StatusTabUnderList);
+        assert_eq!(tab_seam_cell(true, true, false, false), TabSeamCell::ListTabOverStatus);
+        assert_eq!(tab_seam_cell(false, true, true, false), TabSeamCell::StatusTab);
     }
 
     #[test]
