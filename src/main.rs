@@ -1272,11 +1272,10 @@ fn tab_seam_cell_style(
     status_accent: Color,
 ) -> Style {
     let row_bg = tab_seam_row_bg(status_focused);
-    let row_style = Style::default().bg(row_bg);
     match cell {
         TabSeamCell::ListTab => {
             if status_focused {
-                row_style.fg(list_accent)
+                Style::default().bg(BOARD_BG).fg(list_accent)
             } else {
                 Style::default()
                     .bg(TAB_SEAM_LIST_TAB_BG)
