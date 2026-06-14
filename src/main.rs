@@ -5,10 +5,12 @@ use std::{
     io::{self, Stdout, Write},
     path::Path,
     process::{self, Command},
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
     execute,
@@ -244,6 +246,23 @@ impl App {
             Err(err) => {
                 self.tasks.clear();
                 self.status_line = Some(format!("Failed to load tasks: {err}"));
+            }
+        }
+    }
+
+    fn reconcile_focus_after_external_change(&mut self) {
+        let task_exists = |id: &str| self.tasks.iter().any(|t| t.frontmatter.id == id);
+
+        if let Some(id) = &self.focused_task {
+            if !task_exists(id) {
+                self.focused_task = None;
+                self.task_action_mode = false;
+            }
+        }
+
+        if let Some(id) = &self.detail_task_id {
+            if !task_exists(id) {
+                self.detail_task_id = None;
             }
         }
     }
@@ -973,6 +992,62 @@ fn drain_escape_followups() -> Result<()> {
     Ok(())
 }
 
+const FILE_WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
+
+struct WhatDirWatcher {
+    _watcher: RecommendedWatcher,
+    rx: Receiver<notify::Result<notify::Event>>,
+    pending: bool,
+    last_event: Option<Instant>,
+}
+
+impl WhatDirWatcher {
+    fn new(tasks_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(tasks_dir).with_context(|| {
+            format!("Failed to create task directory {}", tasks_dir.display())
+        })?;
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.send(res);
+            },
+            Config::default(),
+        )
+        .context("Failed to create filesystem watcher")?;
+        watcher
+            .watch(tasks_dir, RecursiveMode::Recursive)
+            .with_context(|| format!("Failed to watch task directory {}", tasks_dir.display()))?;
+
+        Ok(Self {
+            _watcher: watcher,
+            rx,
+            pending: false,
+            last_event: None,
+        })
+    }
+
+    fn ingest_events(&mut self) {
+        while let Ok(res) = self.rx.try_recv() {
+            if res.is_ok() {
+                self.pending = true;
+                self.last_event = Some(Instant::now());
+            }
+        }
+    }
+
+    fn should_refresh(&self) -> bool {
+        self.pending
+            && self
+                .last_event
+                .is_some_and(|t| t.elapsed() >= FILE_WATCH_DEBOUNCE)
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+}
+
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     drain_pending_input()?;
 
@@ -989,8 +1064,15 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     let mut app = App::load();
+    let mut dir_watcher = WhatDirWatcher::new(app.tasks_dir)?;
     loop {
         app.tick();
+        dir_watcher.ingest_events();
+        if dir_watcher.should_refresh() {
+            app.refresh_list();
+            app.reconcile_focus_after_external_change();
+            dir_watcher.clear_pending();
+        }
         terminal.draw(|f| ui(f, &app))?;
 
         if event::poll(Duration::from_millis(50))? {
@@ -1064,6 +1146,38 @@ fn parse_status(input: &str) -> Result<tasks::Status> {
         "done" => Ok(tasks::Status::Done),
         _ => anyhow::bail!("Invalid status `{input}`. Use backlog|ready|in_progress|stopped|done"),
     }
+}
+
+fn cli_help_text() -> &'static str {
+    r#"what - task board TUI and CLI
+
+Usage:
+  what                         Open the interactive board
+  what help                    Show this help
+  what task <command> ...      Manage tasks from the shell
+
+Task commands:
+  add <title...>               Create a task (default list: Inbox)
+  list [--json]                List tasks grouped by status, or as JSON
+  show <id>                    Print full task markdown
+  move <id> <status>           Change task status
+  deps add <id> <dep_id>       Require dep_id to be done before id can start
+  deps rm <id> <dep_id>        Remove a dependency
+  delete <id>                  Delete a task
+
+Statuses (for move):
+  backlog, ready, in_progress, stopped, done
+
+Examples:
+  what task add Buy milk
+  what task list --json
+  what task show a3f9c1
+  what task move a3f9c1 ready
+  what task deps add a3f9c1 b1c2d3
+  what task delete a3f9c1
+
+Tasks live as markdown files in .what/
+"#
 }
 
 fn run_task_cli(args: &[String], tasks_dir: &Path) -> Result<String> {
@@ -1172,13 +1286,30 @@ fn run_task_cli(args: &[String], tasks_dir: &Path) -> Result<String> {
 
 fn try_cli_mode() -> Result<bool> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("task") {
+    if args.is_empty() {
         return Ok(false);
     }
 
-    let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
-    print!("{output}");
-    process::exit(0);
+    match args[0].as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{}", cli_help_text());
+            process::exit(0);
+        }
+        "task" => {
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("help") | Some("--help") | Some("-h")
+            ) {
+                print!("{}", cli_help_text());
+                process::exit(0);
+            }
+
+            let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
+            print!("{output}");
+            process::exit(0);
+        }
+        cmd => anyhow::bail!("Unknown command `{cmd}`. Run `what help` for usage."),
+    }
 }
 
 const STATUS_BAR_HEIGHT: u16 = 1;
@@ -2371,6 +2502,18 @@ mod cli_tests {
         assert!(!task_after.frontmatter.depends_on.iter().any(|d| d == &dep_id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_help_includes_commands() {
+        let help = cli_help_text();
+        assert!(help.contains("what task add"));
+        assert!(help.contains("what task list"));
+        assert!(help.contains("what task show"));
+        assert!(help.contains("what task move"));
+        assert!(help.contains("what task deps"));
+        assert!(help.contains("what task delete"));
+        assert!(help.contains("in_progress"));
     }
 
     #[test]
