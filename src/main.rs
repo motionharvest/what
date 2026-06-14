@@ -180,7 +180,6 @@ struct App {
     list_load_warnings: Vec<String>,
     status_line: Option<String>,
     tasks_dir: &'static Path,
-    list_registry_path: &'static Path,
     focused_task: Option<String>,
     task_action_mode: bool,
     blocked_modal: Option<Vec<BlockedDependency>>,
@@ -210,8 +209,7 @@ impl App {
             active_list: tasks::DEFAULT_LIST_NAME.to_string(),
             list_load_warnings: Vec::new(),
             status_line: None,
-            tasks_dir: Path::new(".tasks"),
-            list_registry_path: Path::new(tasks::LIST_REGISTRY_FILE),
+            tasks_dir: Path::new(tasks::WHAT_DIR),
             focused_task: None,
             task_action_mode: false,
             blocked_modal: None,
@@ -228,7 +226,10 @@ impl App {
     }
 
     fn refresh_list(&mut self) {
-        match tasks::load_tasks_with_registry(self.tasks_dir, self.list_registry_path) {
+        match tasks::load_tasks_with_registry(
+            self.tasks_dir,
+            &tasks::list_registry_path(self.tasks_dir),
+        ) {
             Ok((tasks, lists, warnings)) => {
                 self.tasks = tasks;
                 self.lists = lists;
@@ -1175,7 +1176,7 @@ fn try_cli_mode() -> Result<bool> {
         return Ok(false);
     }
 
-    let output = run_task_cli(&args[1..], Path::new(".tasks"))?;
+    let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
     print!("{output}");
     process::exit(0);
 }
@@ -1186,6 +1187,29 @@ const HEADER_PAD_X: u16 = 1;
 const BOARD_ID_WIDTH: usize = 8;
 const BOARD_DATE_WIDTH: usize = 20;
 const BOARD_DETAILED_WIDTH: usize = 8;
+const TAB_ACTIVE_BG: Color = Color::Rgb(70, 70, 140);
+const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
+const BOARD_BG: Color = Color::Rgb(28, 28, 36);
+const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
+const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
+const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
+const ENTRY_BG_UNFOCUSED: Color = Color::Rgb(25, 25, 25);
+
+fn tab_accent_color(row_focused: bool) -> Color {
+    if row_focused {
+        TAB_ACTIVE_BG
+    } else {
+        TAB_SELECTED_INACTIVE_BG
+    }
+}
+
+fn active_tab_style(row_focused: bool) -> Style {
+    if row_focused {
+        Style::default().bg(TAB_ACTIVE_BG).fg(Color::White)
+    } else {
+        Style::default().bg(TAB_SELECTED_INACTIVE_BG).fg(Color::White)
+    }
+}
 
 fn content_bottom(area: Rect) -> u16 {
     area.height.saturating_sub(STATUS_BAR_HEIGHT)
@@ -1279,9 +1303,9 @@ fn ui(f: &mut Frame, app: &App) {
     }
 
     let input_style = if input_focused {
-        Style::default().bg(Color::Rgb(40, 40, 40))
+        Style::default().bg(ENTRY_BG_FOCUSED)
     } else {
-        Style::default().bg(Color::Rgb(25, 25, 25)).fg(Color::DarkGray)
+        Style::default().bg(ENTRY_BG_UNFOCUSED).fg(Color::DarkGray)
     };
     let wrap_width = input_wrap_width(metrics.input_width) as usize;
     let input_lines = wrap_for_input_display(&app.task, wrap_width);
@@ -1320,11 +1344,33 @@ fn ui(f: &mut Frame, app: &App) {
     if board_focused && list_tabs_y < content_bottom {
         let board_focus_height = (board_y + board_height).saturating_sub(list_tabs_y);
         f.render_widget(
-            Paragraph::new("").style(Style::default().bg(Color::Rgb(28, 28, 36))),
+            Paragraph::new("").style(Style::default().bg(BOARD_BG)),
             Rect::new(0, list_tabs_y, area.width, board_focus_height),
         );
+
+        if app.focus_level == FocusLevel::Lists {
+            let list_section_y = list_tabs_y.saturating_sub(1);
+            let list_section_h = 3.min(content_bottom.saturating_sub(list_section_y));
+            if list_section_h > 0 {
+                f.render_widget(
+                    Paragraph::new("").style(Style::default().bg(LIST_ROW_SELECTED_BG)),
+                    Rect::new(0, list_section_y, area.width, list_section_h),
+                );
+            }
+        } else if app.focus_level == FocusLevel::Status {
+            let status_section_y = status_tabs_y.saturating_sub(1);
+            let status_section_h = content_bottom.saturating_sub(status_section_y);
+            if status_section_h > 0 {
+                f.render_widget(
+                    Paragraph::new("").style(Style::default().bg(STATUS_ROW_SELECTED_BG)),
+                    Rect::new(0, status_section_y, area.width, status_section_h),
+                );
+            }
+        }
     }
 
+    let list_row_focused = app.focus_level == FocusLevel::Lists;
+    let list_accent = tab_accent_color(list_row_focused);
     let list_tab_rects = list_tab_rects(area, list_tabs_y, &app.lists, &list_counts);
     let list_cap_y = list_tabs_y.saturating_sub(1);
     if list_cap_y < content_bottom {
@@ -1337,7 +1383,7 @@ fn ui(f: &mut Frame, app: &App) {
             if rect.width > 0 {
                 let cap = "▄".repeat(rect.width as usize);
                 f.render_widget(
-                    Paragraph::new(cap).style(Style::default().fg(Color::Rgb(55, 55, 110))),
+                    Paragraph::new(cap).style(Style::default().fg(list_accent)),
                     Rect::new(rect.x, list_cap_y, rect.width, 1),
                 );
             }
@@ -1347,10 +1393,8 @@ fn ui(f: &mut Frame, app: &App) {
     for (idx, entry) in app.lists.iter().enumerate() {
         let is_active_list = entry.display_name == app.active_list;
         let label = list_tab_label(&entry.display_name, list_counts[idx]);
-        let style = if is_active_list && app.focus_level == FocusLevel::Lists {
-            Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White)
-        } else if is_active_list {
-            Style::default().bg(Color::Rgb(45, 45, 90)).fg(Color::White)
+        let style = if is_active_list {
+            active_tab_style(list_row_focused)
         } else {
             Style::default().fg(Color::Gray)
         };
@@ -1374,12 +1418,14 @@ fn ui(f: &mut Frame, app: &App) {
         }
         let underline: String = underline_chars.into_iter().collect();
         f.render_widget(
-            Paragraph::new(underline).style(Style::default().fg(Color::Rgb(55, 55, 110))),
+            Paragraph::new(underline).style(Style::default().fg(list_accent)),
             Rect::new(0, list_underline_y, area.width, 1),
         );
     }
 
     let statuses = tasks::Status::ordered();
+    let status_row_focused = app.focus_level == FocusLevel::Status;
+    let status_accent = tab_accent_color(status_row_focused);
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
     let status_cap_y = status_tabs_y.saturating_sub(1);
@@ -1389,7 +1435,7 @@ fn ui(f: &mut Frame, app: &App) {
             if rect.width > 0 {
                 let cap = "▄".repeat(rect.width as usize);
                 f.render_widget(
-                    Paragraph::new(cap).style(Style::default().fg(Color::Rgb(70, 70, 140))),
+                    Paragraph::new(cap).style(Style::default().fg(status_accent)),
                     Rect::new(rect.x, status_cap_y, rect.width, 1),
                 );
             }
@@ -1399,10 +1445,8 @@ fn ui(f: &mut Frame, app: &App) {
     for (idx, status) in statuses.iter().enumerate() {
         let is_active = *status == app.active_tab;
         let label = tab_label(*status, tab_counts[idx]);
-        let style = if is_active && app.focus_level == FocusLevel::Status {
-            Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White)
-        } else if is_active {
-            Style::default().bg(Color::Rgb(45, 45, 90)).fg(Color::White)
+        let style = if is_active {
+            active_tab_style(status_row_focused)
         } else {
             Style::default().fg(Color::Gray)
         };
@@ -1422,7 +1466,7 @@ fn ui(f: &mut Frame, app: &App) {
         }
         let underline: String = underline_chars.into_iter().collect();
         f.render_widget(
-            Paragraph::new(underline).style(Style::default().fg(Color::Rgb(70, 70, 140))),
+            Paragraph::new(underline).style(Style::default().fg(status_accent)),
             Rect::new(0, tab_underline_y, area.width, 1),
         );
     }
@@ -1950,13 +1994,18 @@ fn list_tab_rects(
     lists: &[tasks::ListEntry],
     counts: &[usize],
 ) -> Vec<Rect> {
-    let mut rects = Vec::with_capacity(lists.len());
-    let mut x = 0u16;
+    let widths: Vec<u16> = lists
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| list_tab_label(&entry.display_name, counts[idx]).chars().count() as u16)
+        .collect();
 
-    for (idx, entry) in lists.iter().enumerate() {
-        let label = list_tab_label(&entry.display_name, counts[idx]);
-        let label_width = label.chars().count() as u16;
-        let width = label_width.min(area.width.saturating_sub(x));
+    let total_width: u16 = widths.iter().copied().sum();
+    let mut x = area.width.saturating_sub(total_width);
+
+    let mut rects = Vec::with_capacity(lists.len());
+    for width in widths {
+        let width = width.min(area.width.saturating_sub(x));
         rects.push(Rect::new(x, list_tabs_y, width, 1));
         x = x.saturating_add(width);
     }

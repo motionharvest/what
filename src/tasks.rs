@@ -48,8 +48,13 @@ impl Status {
 }
 
 pub const DEFAULT_LIST_NAME: &str = "Inbox";
+pub const WHAT_DIR: &str = ".what";
 pub const LIST_REGISTRY_FILE: &str = ".lists";
 pub const DEFAULT_LIST_REGISTRY: &str = "default Inbox\n";
+
+pub fn list_registry_path(what_dir: &Path) -> PathBuf {
+    what_dir.join(LIST_REGISTRY_FILE)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
@@ -135,6 +140,11 @@ pub fn parse_list_registry(input: &str) -> Result<Vec<ListEntry>> {
 
 pub fn load_list_registry(path: &Path) -> Result<Vec<ListEntry>> {
     if !path.exists() {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         fs::write(path, DEFAULT_LIST_REGISTRY)?;
     }
     let content = fs::read_to_string(path)
@@ -223,7 +233,7 @@ pub fn serialize_task_markdown(task: &TaskDocument) -> Result<String> {
 }
 
 pub fn load_tasks(tasks_dir: &Path) -> Result<Vec<TaskDocument>> {
-    let (tasks, _, _) = load_tasks_with_registry(tasks_dir, Path::new(LIST_REGISTRY_FILE))?;
+    let (tasks, _, _) = load_tasks_with_registry(tasks_dir, &list_registry_path(tasks_dir))?;
     Ok(tasks)
 }
 
@@ -277,7 +287,7 @@ pub fn create_task_with_fields(
 ) -> Result<TaskDocument> {
     create_task_with_fields_registry(
         tasks_dir,
-        Path::new(LIST_REGISTRY_FILE),
+        &list_registry_path(tasks_dir),
         title,
         status,
         list,
@@ -697,12 +707,12 @@ attention_from: []
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn temp_registry_path(dir: &Path) -> PathBuf {
-        dir.join(".lists")
+    fn temp_registry_path(tasks_dir: &Path) -> PathBuf {
+        list_registry_path(tasks_dir)
     }
 
-    fn write_registry(dir: &Path, content: &str) {
-        fs::write(temp_registry_path(dir), content).expect("write registry");
+    fn write_registry(tasks_dir: &Path, content: &str) {
+        fs::write(temp_registry_path(tasks_dir), content).expect("write registry");
     }
 
     #[test]
@@ -717,9 +727,9 @@ attention_from: []
     #[test]
     fn missing_list_assigns_inbox_on_load() {
         let dir = temp_tasks_dir();
-        write_registry(&dir, "default Inbox\n");
         let tasks_dir = dir.join("tasks");
         fs::create_dir_all(&tasks_dir).expect("mkdir");
+        write_registry(&tasks_dir, "default Inbox\n");
 
         fs::write(
             tasks_dir.join("abcdef.md"),
@@ -739,7 +749,7 @@ attention_from: []
         .expect("write legacy task");
 
         let (tasks, _, warnings) =
-            load_tasks_with_registry(&tasks_dir, &temp_registry_path(&dir)).expect("load");
+            load_tasks_with_registry(&tasks_dir, &temp_registry_path(&tasks_dir)).expect("load");
         assert_eq!(tasks.len(), 1);
         assert!(warnings.iter().any(|w| w.contains("missing list")));
         assert_eq!(tasks[0].frontmatter.list, DEFAULT_LIST_NAME);
@@ -749,13 +759,13 @@ attention_from: []
     #[test]
     fn rejects_cross_list_dependency() {
         let dir = temp_tasks_dir();
-        write_registry(&dir, "default Inbox\nwork Work\n");
         let tasks_dir = dir.join("tasks");
         fs::create_dir_all(&tasks_dir).expect("mkdir");
+        write_registry(&tasks_dir, "default Inbox\nwork Work\n");
 
         let a = create_task_with_fields_registry(
             &tasks_dir,
-            &temp_registry_path(&dir),
+            &temp_registry_path(&tasks_dir),
             "Inbox task",
             Status::Backlog,
             "Inbox",
@@ -765,7 +775,7 @@ attention_from: []
         .expect("create inbox task");
         let b = create_task_with_fields_registry(
             &tasks_dir,
-            &temp_registry_path(&dir),
+            &temp_registry_path(&tasks_dir),
             "Work task",
             Status::Backlog,
             "Work",
