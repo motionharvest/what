@@ -1289,7 +1289,7 @@ fn tab_seam_cell_style(
                     .fg(status_accent)
             } else {
                 Style::default()
-                    .bg(BOARD_BG)
+                    .bg(list_accent)
                     .fg(TAB_SEAM_STATUS_UNDER_LIST_BG)
             }
         }
