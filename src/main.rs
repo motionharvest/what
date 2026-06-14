@@ -187,7 +187,7 @@ struct App {
 
 impl App {
     fn load() -> Self {
-        let settings_path = ".backlog-task-create.json";
+        let settings_path = ".what.json";
         let prompt = fs::read_to_string(settings_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
@@ -392,7 +392,7 @@ impl App {
 
         let mut tmp = env::temp_dir();
         tmp.push(format!(
-            "backlog-task-create-notes-{:06x}.md",
+            "what-notes-{:06x}.md",
             rand::random::<u32>() & 0xFFFFFF
         ));
         fs::write(&tmp, &form.notes)?;
@@ -1868,7 +1868,7 @@ mod cli_tests {
     fn temp_tasks_dir() -> std::path::PathBuf {
         let mut dir = std::env::temp_dir();
         let suffix = format!(
-            "backlog-task-create-cli-test-{:06x}",
+            "what-cli-test-{:06x}",
             rand::random::<u32>() & 0xFFFFFF
         );
         dir.push(suffix);

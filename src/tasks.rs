@@ -403,7 +403,7 @@ mod tests {
 
     fn temp_tasks_dir() -> PathBuf {
         let mut dir = std::env::temp_dir();
-        let suffix = format!("backlog-task-create-test-{:06x}", rand::thread_rng().gen_range(0..=0xFFFFFFu32));
+        let suffix = format!("what-test-{:06x}", rand::thread_rng().gen_range(0..=0xFFFFFFu32));
         dir.push(suffix);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir

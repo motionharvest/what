@@ -1,6 +1,6 @@
 # Local task/workflow state
 .tasks/
-.backlog-task-create.json
+.what.json
 
 # Rust build artifacts
 /target/
