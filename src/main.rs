@@ -1224,32 +1224,51 @@ fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
     }
 }
 
-fn shared_border_char(in_list: bool, in_status: bool, status_focused: bool) -> char {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SharedBorderCell {
+    ListTab,
+    StatusTab,
+    StatusFill,
+}
+
+fn shared_border_cell(in_list: bool, in_status: bool, status_focused: bool) -> SharedBorderCell {
     match (in_list, in_status) {
         (true, true) => {
             if status_focused {
-                '▄'
+                SharedBorderCell::StatusTab
             } else {
-                '▀'
+                SharedBorderCell::ListTab
             }
         }
-        (false, true) => '▄',
+        (false, true) => SharedBorderCell::StatusTab,
         (true, false) => {
             if status_focused {
-                '─'
+                SharedBorderCell::StatusFill
             } else {
-                '▀'
+                SharedBorderCell::ListTab
             }
         }
-        (false, false) => '─',
+        (false, false) => SharedBorderCell::StatusFill,
     }
 }
 
-fn shared_border_char_style(ch: char, list_accent: Color, status_accent: Color) -> Style {
-    match ch {
-        '▀' => Style::default().fg(list_accent),
-        '▄' => Style::default().fg(status_accent),
-        _ => Style::default().fg(list_accent),
+fn shared_border_cell_char(cell: SharedBorderCell) -> char {
+    match cell {
+        SharedBorderCell::ListTab => '▀',
+        SharedBorderCell::StatusTab | SharedBorderCell::StatusFill => '▄',
+    }
+}
+
+fn shared_border_cell_style(
+    cell: SharedBorderCell,
+    list_accent: Color,
+    status_accent: Color,
+) -> Style {
+    let list_bg = Style::default().bg(LIST_ROW_SELECTED_BG);
+    match cell {
+        SharedBorderCell::ListTab => list_bg.fg(list_accent),
+        SharedBorderCell::StatusTab => list_bg.fg(status_accent),
+        SharedBorderCell::StatusFill => list_bg.fg(BOARD_BG),
     }
 }
 
@@ -1265,30 +1284,28 @@ fn shared_border_line(
     let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
     let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
 
-    let mut chars = Vec::with_capacity(width);
-    for i in 0..width {
-        let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
-        let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
-        chars.push(shared_border_char(
-            in_list,
-            in_status,
-            status_focused,
-        ));
-    }
+    let cells: Vec<SharedBorderCell> = (0..width)
+        .map(|i| {
+            let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
+            let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
+            shared_border_cell(in_list, in_status, status_focused)
+        })
+        .collect();
 
     let mut spans = Vec::new();
     let mut idx = 0;
-    while idx < chars.len() {
-        let ch = chars[idx];
-        let style = shared_border_char_style(ch, list_accent, status_accent);
+    while idx < cells.len() {
+        let cell = cells[idx];
+        let style = shared_border_cell_style(cell, list_accent, status_accent);
+        let ch = shared_border_cell_char(cell);
         let mut end = idx + 1;
-        while end < chars.len()
-            && chars[end] == ch
-            && shared_border_char_style(chars[end], list_accent, status_accent) == style
+        while end < cells.len()
+            && cells[end] == cell
+            && shared_border_cell_style(cells[end], list_accent, status_accent) == style
         {
             end += 1;
         }
-        let segment: String = chars[idx..end].iter().collect();
+        let segment: String = std::iter::repeat_n(ch, end - idx).collect();
         spans.push(Span::styled(segment, style));
         idx = end;
     }
@@ -1443,7 +1460,7 @@ fn ui(f: &mut Frame, app: &App) {
                 );
             }
         } else if app.focus_level == FocusLevel::Status {
-            let status_section_y = status_tabs_y.saturating_sub(1);
+            let status_section_y = status_tabs_y;
             let status_section_h = content_bottom.saturating_sub(status_section_y);
             if status_section_h > 0 {
                 f.render_widget(
@@ -1493,6 +1510,11 @@ fn ui(f: &mut Frame, app: &App) {
 
     let shared_border_y = list_tabs_y + 1;
     if shared_border_y < content_bottom {
+        f.render_widget(
+            Paragraph::new("").style(Style::default().bg(LIST_ROW_SELECTED_BG)),
+            Rect::new(0, shared_border_y, area.width, 1),
+        );
+
         let active_list_rect = app
             .lists
             .iter()
@@ -2373,14 +2395,33 @@ mod cli_tests {
     }
 
     #[test]
-    fn shared_border_char_handles_overlap_and_focus() {
-        assert_eq!(shared_border_char(true, true, true), '▄');
-        assert_eq!(shared_border_char(true, true, false), '▀');
-        assert_eq!(shared_border_char(false, true, false), '▄');
-        assert_eq!(shared_border_char(false, true, true), '▄');
-        assert_eq!(shared_border_char(true, false, false), '▀');
-        assert_eq!(shared_border_char(true, false, true), '─');
-        assert_eq!(shared_border_char(false, false, false), '─');
+    fn shared_border_cell_handles_overlap_and_focus() {
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(true, true, true)),
+            '▄'
+        );
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(true, true, false)),
+            '▀'
+        );
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(false, true, false)),
+            '▄'
+        );
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(true, false, false)),
+            '▀'
+        );
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(true, false, true)),
+            '▄'
+        );
+        assert_eq!(
+            shared_border_cell_char(shared_border_cell(false, false, false)),
+            '▄'
+        );
+        assert_eq!(shared_border_cell(false, false, false), SharedBorderCell::StatusFill);
+        assert_eq!(shared_border_cell(false, true, true), SharedBorderCell::StatusTab);
     }
 
     #[test]
