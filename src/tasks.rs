@@ -47,11 +47,28 @@ impl Status {
     }
 }
 
+pub const DEFAULT_LIST_NAME: &str = "Inbox";
+pub const WHAT_DIR: &str = ".what";
+pub const LIST_REGISTRY_FILE: &str = ".lists";
+pub const DEFAULT_LIST_REGISTRY: &str = "default Inbox\n";
+
+pub fn list_registry_path(what_dir: &Path) -> PathBuf {
+    what_dir.join(LIST_REGISTRY_FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    pub slug: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFrontmatter {
     pub id: String,
     pub title: String,
     pub status: Status,
+    #[serde(default)]
+    pub list: String,
     pub depends_on: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -90,6 +107,97 @@ impl TaskDocument {
     }
 }
 
+pub fn parse_list_registry(input: &str) -> Result<Vec<ListEntry>> {
+    let mut entries = Vec::new();
+    for (line_no, line) in input.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(slug) = parts.next() else {
+            continue;
+        };
+        let display_name = parts.collect::<Vec<_>>().join(" ");
+        if display_name.is_empty() {
+            bail!(
+                "Invalid list registry line {}: expected `slug display_name`",
+                line_no + 1
+            );
+        }
+        entries.push(ListEntry {
+            slug: slug.to_string(),
+            display_name,
+        });
+    }
+
+    if entries.is_empty() {
+        bail!("List registry must contain at least one list");
+    }
+
+    Ok(entries)
+}
+
+pub fn load_list_registry(path: &Path) -> Result<Vec<ListEntry>> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, DEFAULT_LIST_REGISTRY)?;
+    }
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed reading list registry {}", path.display()))?;
+    parse_list_registry(&content)
+}
+
+pub fn validate_list_name(registry: &[ListEntry], name: &str) -> bool {
+    registry.iter().any(|entry| entry.display_name == name)
+}
+
+pub fn resolve_list_name(registry: &[ListEntry], name: &str) -> String {
+    if name.trim().is_empty() || !validate_list_name(registry, name) {
+        DEFAULT_LIST_NAME.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn normalize_task_lists(
+    tasks: &mut [TaskDocument],
+    registry: &[ListEntry],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for task in tasks.iter_mut() {
+        let raw = task.frontmatter.list.trim();
+        if raw.is_empty() {
+            task.frontmatter.list = DEFAULT_LIST_NAME.to_string();
+            warnings.push(format!(
+                "Task {} missing list; assigned to {DEFAULT_LIST_NAME}",
+                task.frontmatter.id
+            ));
+        } else if !validate_list_name(registry, raw) {
+            warnings.push(format!(
+                "Task {} has unknown list `{raw}`; assigned to {DEFAULT_LIST_NAME}",
+                task.frontmatter.id
+            ));
+            task.frontmatter.list = DEFAULT_LIST_NAME.to_string();
+        }
+    }
+    warnings
+}
+
+pub fn tasks_for_list<'a>(
+    tasks: &'a [TaskDocument],
+    list_name: &str,
+) -> Vec<&'a TaskDocument> {
+    tasks
+        .iter()
+        .filter(|task| task.frontmatter.list == list_name)
+        .collect()
+}
+
 pub fn validate_task_id(id: &str) -> Result<()> {
     let is_valid = id.len() == 6 && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
     if is_valid {
@@ -125,8 +233,17 @@ pub fn serialize_task_markdown(task: &TaskDocument) -> Result<String> {
 }
 
 pub fn load_tasks(tasks_dir: &Path) -> Result<Vec<TaskDocument>> {
+    let (tasks, _, _) = load_tasks_with_registry(tasks_dir, &list_registry_path(tasks_dir))?;
+    Ok(tasks)
+}
+
+pub fn load_tasks_with_registry(
+    tasks_dir: &Path,
+    registry_path: &Path,
+) -> Result<(Vec<TaskDocument>, Vec<ListEntry>, Vec<String>)> {
+    let registry = load_list_registry(registry_path)?;
     if !tasks_dir.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), registry, Vec::new()));
     }
 
     let mut tasks = Vec::new();
@@ -145,17 +262,46 @@ pub fn load_tasks(tasks_dir: &Path) -> Result<Vec<TaskDocument>> {
     }
 
     tasks.sort_by(|a, b| a.frontmatter.created_at.cmp(&b.frontmatter.created_at));
-    Ok(tasks)
+    let warnings = normalize_task_lists(&mut tasks, &registry);
+    Ok((tasks, registry, warnings))
 }
 
 pub fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
-    create_task_with_fields(tasks_dir, title, Status::Backlog, Vec::new(), "")
+    create_task_with_fields(
+        tasks_dir,
+        title,
+        Status::Backlog,
+        DEFAULT_LIST_NAME,
+        Vec::new(),
+        "",
+    )
 }
 
 pub fn create_task_with_fields(
     tasks_dir: &Path,
     title: &str,
     status: Status,
+    list: &str,
+    depends_on: Vec<String>,
+    body: &str,
+) -> Result<TaskDocument> {
+    create_task_with_fields_registry(
+        tasks_dir,
+        &list_registry_path(tasks_dir),
+        title,
+        status,
+        list,
+        depends_on,
+        body,
+    )
+}
+
+pub fn create_task_with_fields_registry(
+    tasks_dir: &Path,
+    registry_path: &Path,
+    title: &str,
+    status: Status,
+    list: &str,
     depends_on: Vec<String>,
     body: &str,
 ) -> Result<TaskDocument> {
@@ -166,9 +312,15 @@ pub fn create_task_with_fields(
 
     fs::create_dir_all(tasks_dir)?;
 
+    let registry = load_list_registry(registry_path)?;
+    let list = resolve_list_name(&registry, list);
+
     for dep in &depends_on {
         validate_task_id(dep)?;
-        find_task(tasks_dir, dep)?.ok_or_else(|| anyhow!("Dependency `{dep}` not found"))?;
+        let dep_task = find_task(tasks_dir, dep)?.ok_or_else(|| anyhow!("Dependency `{dep}` not found"))?;
+        if dep_task.frontmatter.list != list {
+            bail!("Dependencies must be within the same list");
+        }
     }
 
     let id = generate_unique_id(tasks_dir)?;
@@ -178,6 +330,7 @@ pub fn create_task_with_fields(
             id: id.clone(),
             title: title.to_string(),
             status,
+            list,
             depends_on,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -227,7 +380,11 @@ pub fn add_dependency(tasks_dir: &Path, id: &str, dep_id: &str) -> Result<()> {
     }
 
     let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
-    find_task(tasks_dir, dep_id)?.ok_or_else(|| anyhow!("Dependency `{dep_id}` not found"))?;
+    let dep_task = find_task(tasks_dir, dep_id)?.ok_or_else(|| anyhow!("Dependency `{dep_id}` not found"))?;
+
+    if task.frontmatter.list != dep_task.frontmatter.list {
+        bail!("Dependencies must be within the same list");
+    }
 
     if task.frontmatter.depends_on.iter().any(|d| d == dep_id) {
         return Ok(());
@@ -265,8 +422,18 @@ pub fn move_task(tasks_dir: &Path, id: &str, status: Status) -> Result<()> {
         let mut unmet = Vec::new();
         for dep in &task.frontmatter.depends_on {
             match all.iter().find(|t| t.frontmatter.id == *dep) {
-                Some(dep_task) if dep_task.frontmatter.status == Status::Done => {}
-                _ => unmet.push(dep.clone()),
+                Some(dep_task) if dep_task.frontmatter.status == Status::Done => {
+                    if dep_task.frontmatter.list != task.frontmatter.list {
+                        bail!("Dependencies must be within the same list");
+                    }
+                }
+                Some(dep_task) => {
+                    if dep_task.frontmatter.list != task.frontmatter.list {
+                        bail!("Dependencies must be within the same list");
+                    }
+                    unmet.push(dep.clone());
+                }
+                None => unmet.push(dep.clone()),
             }
         }
 
@@ -415,6 +582,7 @@ mod tests {
 id: a1b2c3
 title: "Add task schema"
 status: backlog
+list: Inbox
 depends_on: [d4e5f6]
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
@@ -442,6 +610,7 @@ Body text.
 id: a1b2c3
 title: "Bad status"
 status: todo
+list: Inbox
 depends_on: []
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
@@ -461,6 +630,7 @@ attention_from: []
 id: ZZ99aa
 title: "Bad id"
 status: backlog
+list: Inbox
 depends_on: []
 created_at: 2026-06-11T00:00:00Z
 updated_at: 2026-06-11T00:00:00Z
@@ -533,6 +703,90 @@ attention_from: []
 
         let b2 = find_task(&dir, &b.frontmatter.id).expect("find ok").expect("exists");
         assert!(b2.frontmatter.depends_on.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_registry_path(tasks_dir: &Path) -> PathBuf {
+        list_registry_path(tasks_dir)
+    }
+
+    fn write_registry(tasks_dir: &Path, content: &str) {
+        fs::write(temp_registry_path(tasks_dir), content).expect("write registry");
+    }
+
+    #[test]
+    fn parse_list_registry_reads_slug_and_display_name() {
+        let entries = parse_list_registry("default Inbox\nwork Work\n").expect("parse");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].slug, "default");
+        assert_eq!(entries[0].display_name, "Inbox");
+        assert_eq!(entries[1].display_name, "Work");
+    }
+
+    #[test]
+    fn missing_list_assigns_inbox_on_load() {
+        let dir = temp_tasks_dir();
+        let tasks_dir = dir.join("tasks");
+        fs::create_dir_all(&tasks_dir).expect("mkdir");
+        write_registry(&tasks_dir, "default Inbox\n");
+
+        fs::write(
+            tasks_dir.join("abcdef.md"),
+            r#"---
+id: abcdef
+title: Legacy
+status: backlog
+depends_on: []
+created_at: unix:1
+updated_at: unix:1
+needs_attention: false
+attention_reason: ""
+attention_from: []
+---
+"#,
+        )
+        .expect("write legacy task");
+
+        let (tasks, _, warnings) =
+            load_tasks_with_registry(&tasks_dir, &temp_registry_path(&tasks_dir)).expect("load");
+        assert_eq!(tasks.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("missing list")));
+        assert_eq!(tasks[0].frontmatter.list, DEFAULT_LIST_NAME);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_cross_list_dependency() {
+        let dir = temp_tasks_dir();
+        let tasks_dir = dir.join("tasks");
+        fs::create_dir_all(&tasks_dir).expect("mkdir");
+        write_registry(&tasks_dir, "default Inbox\nwork Work\n");
+
+        let a = create_task_with_fields_registry(
+            &tasks_dir,
+            &temp_registry_path(&tasks_dir),
+            "Inbox task",
+            Status::Backlog,
+            "Inbox",
+            Vec::new(),
+            "",
+        )
+        .expect("create inbox task");
+        let b = create_task_with_fields_registry(
+            &tasks_dir,
+            &temp_registry_path(&tasks_dir),
+            "Work task",
+            Status::Backlog,
+            "Work",
+            Vec::new(),
+            "",
+        )
+        .expect("create work task");
+
+        let err = add_dependency(&tasks_dir, &b.frontmatter.id, &a.frontmatter.id)
+            .expect_err("cross-list dep");
+        assert!(err.to_string().contains("same list"));
 
         let _ = fs::remove_dir_all(&dir);
     }
