@@ -1410,6 +1410,55 @@ fn tab_seam_cell_style(
     }
 }
 
+fn line_from_styled_glyphs(glyphs: Vec<(char, Style)>) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut idx = 0;
+    while idx < glyphs.len() {
+        let (ch, style) = glyphs[idx];
+        let mut end = idx + 1;
+        while end < glyphs.len() && glyphs[end] == (ch, style) {
+            end += 1;
+        }
+        let segment: String = std::iter::repeat_n(ch, end - idx).collect();
+        spans.push(Span::styled(segment, style));
+        idx = end;
+    }
+
+    Line::from(spans)
+}
+
+fn list_cap_fill_fg(list_focused: bool, status_focused: bool) -> Color {
+    if list_focused {
+        LIST_ROW_SELECTED_BG
+    } else if status_focused {
+        BOARD_BG
+    } else {
+        Color::Black
+    }
+}
+
+fn list_cap_line(
+    area_width: u16,
+    list_rect: Option<Rect>,
+    list_focused: bool,
+    status_focused: bool,
+    list_accent: Color,
+) -> Line<'static> {
+    let width = area_width as usize;
+    let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
+    let fill_fg = list_cap_fill_fg(list_focused, status_focused);
+
+    let glyphs: Vec<(char, Style)> = (0..width)
+        .map(|i| {
+            let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
+            let fg = if in_list { list_accent } else { fill_fg };
+            ('▄', Style::default().bg(Color::Black).fg(fg))
+        })
+        .collect();
+
+    line_from_styled_glyphs(glyphs)
+}
+
 fn tab_seam_line(
     area_width: u16,
     list_rect: Option<Rect>,
@@ -1436,20 +1485,7 @@ fn tab_seam_line(
         })
         .collect();
 
-    let mut spans = Vec::new();
-    let mut idx = 0;
-    while idx < glyphs.len() {
-        let (ch, style) = glyphs[idx];
-        let mut end = idx + 1;
-        while end < glyphs.len() && glyphs[end] == (ch, style) {
-            end += 1;
-        }
-        let segment: String = std::iter::repeat_n(ch, end - idx).collect();
-        spans.push(Span::styled(segment, style));
-        idx = end;
-    }
-
-    Line::from(spans)
+    line_from_styled_glyphs(glyphs)
 }
 
 fn content_bottom(area: Rect) -> u16 {
@@ -1611,29 +1647,27 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 
     let list_row_focused = app.focus_level == FocusLevel::Lists;
+    let status_row_focused = app.focus_level == FocusLevel::Status;
     let list_accent = tab_accent_color(list_row_focused);
     let list_tab_rects = list_tab_rects(area, list_tabs_y, &app.lists, &list_counts);
     let list_cap_y = list_tabs_y.saturating_sub(1);
     if list_cap_y < content_bottom {
-        f.render_widget(
-            Paragraph::new("").style(Style::default().bg(Color::Black)),
-            Rect::new(0, list_cap_y, area.width, 1),
-        );
-
-        if let Some(active_idx) = app
+        let active_list_rect = app
             .lists
             .iter()
             .position(|entry| entry.display_name == app.active_list)
-        {
-            let rect = list_tab_rects[active_idx];
-            if rect.width > 0 {
-                let cap = "▄".repeat(rect.width as usize);
-                f.render_widget(
-                    Paragraph::new(cap).style(Style::default().fg(list_accent)),
-                    Rect::new(rect.x, list_cap_y, rect.width, 1),
-                );
-            }
-        }
+            .map(|idx| list_tab_rects[idx]);
+        let cap_line = list_cap_line(
+            area.width,
+            active_list_rect,
+            list_row_focused,
+            status_row_focused,
+            list_accent,
+        );
+        f.render_widget(
+            Paragraph::new(cap_line),
+            Rect::new(0, list_cap_y, area.width, 1),
+        );
     }
 
     for (idx, entry) in app.lists.iter().enumerate() {
@@ -1648,7 +1682,6 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 
     let statuses = tasks::Status::ordered();
-    let status_row_focused = app.focus_level == FocusLevel::Status;
     let status_accent = tab_accent_color(status_row_focused);
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
@@ -2640,6 +2673,43 @@ mod cli_tests {
             },
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn list_cap_line_uses_lower_half_fill_outside_active_tab() {
+        let list_rect = Some(Rect::new(10, 4, 8, 1));
+        let line = list_cap_line(
+            30,
+            list_rect,
+            true,
+            false,
+            TAB_ACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().count(), 30);
+        assert!(text.chars().all(|ch| ch == '▄'));
+        assert_eq!(line.spans[0].style.fg, Some(LIST_ROW_SELECTED_BG));
+        assert_eq!(line.spans[1].style.fg, Some(TAB_ACTIVE_BG));
+        assert_eq!(line.spans[2].style.fg, Some(LIST_ROW_SELECTED_BG));
+    }
+
+    #[test]
+    fn list_cap_line_uses_board_bg_when_status_focused() {
+        let list_rect = Some(Rect::new(0, 4, 6, 1));
+        let line = list_cap_line(
+            20,
+            list_rect,
+            false,
+            true,
+            TAB_SELECTED_INACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().count(), 20);
+        assert!(text.chars().all(|ch| ch == '▄'));
+        assert_eq!(line.spans[0].style.fg, Some(TAB_SELECTED_INACTIVE_BG));
+        assert_eq!(line.spans[1].style.fg, Some(BOARD_BG));
     }
 
     #[test]
