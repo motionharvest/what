@@ -293,6 +293,7 @@ fn append_comments_section(out: &mut String, tasks_dir: &Path, id: &str) -> Resu
 }
 
 pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
+    tasks::ensure_what_help(tasks_dir, help_text())?;
     let mut args = args.iter();
     let mut out = String::new();
 

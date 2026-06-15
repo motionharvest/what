@@ -50,10 +50,40 @@ impl Status {
 pub const DEFAULT_LIST_NAME: &str = "Inbox";
 pub const WHAT_DIR: &str = ".what";
 pub const LIST_REGISTRY_FILE: &str = ".lists";
+pub const WHAT_HELP_FILE: &str = "HELP.md";
 pub const DEFAULT_LIST_REGISTRY: &str = "default Inbox\n";
 
 pub fn list_registry_path(what_dir: &Path) -> PathBuf {
     what_dir.join(LIST_REGISTRY_FILE)
+}
+
+pub fn what_help_path(what_dir: &Path) -> PathBuf {
+    what_dir.join(WHAT_HELP_FILE)
+}
+
+pub fn ensure_what_dir(tasks_dir: &Path) -> Result<()> {
+    fs::create_dir_all(tasks_dir)?;
+    let lists_path = list_registry_path(tasks_dir);
+    if !lists_path.exists() {
+        fs::write(&lists_path, DEFAULT_LIST_REGISTRY)?;
+    }
+    Ok(())
+}
+
+pub fn ensure_what_help(tasks_dir: &Path, help: &str) -> Result<()> {
+    ensure_what_dir(tasks_dir)?;
+    let path = what_help_path(tasks_dir);
+    if path.exists() {
+        return Ok(());
+    }
+    let content = format!(
+        "# what — CLI reference\n\n\
+         Commands and flags for the task board CLI. Run `what help` for the live version.\n\n\
+         ---\n\n\
+         {help}"
+    );
+    fs::write(&path, content).with_context(|| format!("Failed writing {}", path.display()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,12 +215,11 @@ pub fn parse_list_registry(input: &str) -> Result<Vec<ListEntry>> {
 }
 
 pub fn load_list_registry(path: &Path) -> Result<Vec<ListEntry>> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+    if let Some(tasks_dir) = path.parent() {
+        if !tasks_dir.as_os_str().is_empty() {
+            ensure_what_dir(tasks_dir)?;
         }
+    } else if !path.exists() {
         fs::write(path, DEFAULT_LIST_REGISTRY)?;
     }
     let content = fs::read_to_string(path)
@@ -296,7 +325,7 @@ pub fn load_tasks_with_registry(
     for entry in fs::read_dir(tasks_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+        if !is_task_markdown_file(&path) {
             continue;
         }
 
@@ -841,6 +870,19 @@ fn task_path(tasks_dir: &Path, id: &str) -> PathBuf {
     tasks_dir.join(format!("{id}.md"))
 }
 
+fn is_task_markdown_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("md")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                stem.len() == 6
+                    && stem
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+}
+
 fn would_create_cycle(tasks_dir: &Path, task_id: &str, dep_id: &str) -> Result<bool> {
     let all = load_tasks(tasks_dir)?;
     let mut stack = vec![dep_id.to_string()];
@@ -1041,6 +1083,26 @@ attention_from: []
         assert_eq!(entries[0].slug, "default");
         assert_eq!(entries[0].display_name, "Inbox");
         assert_eq!(entries[1].display_name, "Work");
+    }
+
+    #[test]
+    fn ensure_what_help_writes_scaffold_once() {
+        let dir = temp_tasks_dir();
+        ensure_what_help(&dir, "what add <title>").expect("scaffold");
+
+        let lists = fs::read_to_string(list_registry_path(&dir)).expect("read lists");
+        assert_eq!(lists, DEFAULT_LIST_REGISTRY);
+
+        let help_path = what_help_path(&dir);
+        let help = fs::read_to_string(&help_path).expect("read help");
+        assert!(help.contains("what add <title>"));
+        assert!(help.contains("CLI reference"));
+
+        fs::write(&help_path, "custom help").expect("overwrite help");
+        ensure_what_help(&dir, "other help").expect("scaffold again");
+        assert_eq!(fs::read_to_string(&help_path).expect("read help"), "custom help");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

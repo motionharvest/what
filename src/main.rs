@@ -1095,9 +1095,7 @@ struct WhatDirWatcher {
 
 impl WhatDirWatcher {
     fn new(tasks_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(tasks_dir).with_context(|| {
-            format!("Failed to create task directory {}", tasks_dir.display())
-        })?;
+        tasks::ensure_what_help(tasks_dir, cli::help_text())?;
 
         let (tx, rx) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(
