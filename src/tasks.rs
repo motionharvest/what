@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -104,6 +105,8 @@ pub struct TaskFrontmatter {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_sort_order")]
+    pub sort_order: i64,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,14 +266,29 @@ pub fn normalize_task_lists(
     warnings
 }
 
-pub fn tasks_for_list<'a>(
+fn is_default_sort_order(order: &i64) -> bool {
+    *order == 0
+}
+
+fn task_column_cmp(a: &TaskDocument, b: &TaskDocument) -> Ordering {
+    a.frontmatter
+        .sort_order
+        .cmp(&b.frontmatter.sort_order)
+        .then_with(|| a.frontmatter.created_at.cmp(&b.frontmatter.created_at))
+        .then_with(|| a.frontmatter.id.cmp(&b.frontmatter.id))
+}
+
+pub fn tasks_for_list_and_status<'a>(
     tasks: &'a [TaskDocument],
     list_name: &str,
+    status: Status,
 ) -> Vec<&'a TaskDocument> {
-    tasks
+    let mut out: Vec<_> = tasks
         .iter()
-        .filter(|task| task.frontmatter.list == list_name)
-        .collect()
+        .filter(|task| task.frontmatter.list == list_name && task.frontmatter.status == status)
+        .collect();
+    out.sort_by(|a, b| task_column_cmp(a, b));
+    out
 }
 
 pub fn validate_task_id(id: &str) -> Result<()> {
@@ -456,6 +474,7 @@ pub fn create_task_full_registry(
             needs_attention: false,
             attention_reason: String::new(),
             attention_from: Vec::new(),
+            sort_order: 0,
         },
         body,
     };
@@ -799,6 +818,61 @@ pub fn move_task(tasks_dir: &Path, id: &str, status: Status) -> Result<()> {
     Ok(())
 }
 
+pub fn reorder_task_in_column(tasks_dir: &Path, id: &str, up: bool) -> Result<()> {
+    let id = resolve_task_id(id)?;
+    let mut tasks = load_tasks(tasks_dir)?;
+    let idx = tasks
+        .iter()
+        .position(|task| task.frontmatter.id == id)
+        .ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+
+    let list = tasks[idx].frontmatter.list.clone();
+    let status = tasks[idx].frontmatter.status;
+
+    let mut peer_indices: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| task.frontmatter.list == list && task.frontmatter.status == status)
+        .map(|(peer_idx, _)| peer_idx)
+        .collect();
+    peer_indices.sort_by(|&a, &b| task_column_cmp(&tasks[a], &tasks[b]));
+
+    let pos = peer_indices
+        .iter()
+        .position(|&peer_idx| peer_idx == idx)
+        .ok_or_else(|| anyhow!("Task `{id}` not found in column"))?;
+
+    let swap_pos = if up {
+        pos.checked_sub(1)
+    } else if pos + 1 < peer_indices.len() {
+        Some(pos + 1)
+    } else {
+        None
+    };
+    let Some(swap_pos) = swap_pos else {
+        return Ok(());
+    };
+
+    let mut ordered_ids: Vec<String> = peer_indices
+        .iter()
+        .map(|&peer_idx| tasks[peer_idx].frontmatter.id.clone())
+        .collect();
+    ordered_ids.swap(pos, swap_pos);
+
+    let now = timestamp_string();
+    for (rank, peer_id) in ordered_ids.iter().enumerate() {
+        let peer_idx = tasks
+            .iter()
+            .position(|task| &task.frontmatter.id == peer_id)
+            .expect("peer task must exist");
+        tasks[peer_idx].frontmatter.sort_order = (rank as i64) * 1000;
+        tasks[peer_idx].frontmatter.updated_at = now.clone();
+        save_task(tasks_dir, &tasks[peer_idx])?;
+    }
+
+    Ok(())
+}
+
 pub fn acknowledge_attention(tasks_dir: &Path, id: &str) -> Result<bool> {
     let mut task = match find_task(tasks_dir, id)? {
         Some(task) => task,
@@ -963,6 +1037,31 @@ Body text.
         let rendered = serialize_task_markdown(&parsed).expect("should serialize");
         let reparsed = parse_task_markdown(&rendered).expect("should reparse");
         assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn reorder_task_in_column_moves_task_within_status() {
+        let dir = temp_tasks_dir();
+        let first =
+            create_task_with_fields(&dir, "First", Status::Backlog, DEFAULT_LIST_NAME, Vec::new(), "")
+                .expect("create first");
+        let second =
+            create_task_with_fields(&dir, "Second", Status::Backlog, DEFAULT_LIST_NAME, Vec::new(), "")
+                .expect("create second");
+
+        let loaded = load_tasks(&dir).expect("load");
+        let initial = tasks_for_list_and_status(&loaded, DEFAULT_LIST_NAME, Status::Backlog);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].frontmatter.id, first.frontmatter.id);
+        assert_eq!(initial[1].frontmatter.id, second.frontmatter.id);
+
+        reorder_task_in_column(&dir, &second.frontmatter.id, true).expect("move second up");
+        let reloaded = load_tasks(&dir).expect("reload");
+        let reordered = tasks_for_list_and_status(&reloaded, DEFAULT_LIST_NAME, Status::Backlog);
+        assert_eq!(reordered[0].frontmatter.id, second.frontmatter.id);
+        assert_eq!(reordered[1].frontmatter.id, first.frontmatter.id);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

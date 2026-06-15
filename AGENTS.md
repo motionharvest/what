@@ -82,7 +82,7 @@ Task board behavior:
 - `a` action mode, `v` details modal, `Delete` delete task, `F2` structured entry form
 - Tasks with completed dependencies show `!` until clicked (acknowledge)
 
-Action mode (focused task): ←/→ step status, `b/r/i/s/d` jump status, Enter edit, Esc cancel.
+Action mode (focused task): ←/→ step status, ↑/↓ reorder within column, `b/r/i/s/d` jump status, Enter edit, Esc cancel.
 
 ## Conventions
 

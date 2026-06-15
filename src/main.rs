@@ -554,10 +554,10 @@ impl App {
                 KeyCode::Left => self.move_focused_task_by_step(false),
                 KeyCode::Right => self.move_focused_task_by_step(true),
                 KeyCode::Up => {
-                    self.focus_prev_task(area);
+                    self.reorder_focused_task(true, area);
                 }
                 KeyCode::Down => {
-                    self.focus_next_task(area);
+                    self.reorder_focused_task(false, area);
                 }
                 _ => {}
             }
@@ -743,6 +743,23 @@ impl App {
         self.move_focused_task(status);
     }
 
+    fn reorder_focused_task(&mut self, up: bool, area: Rect) {
+        let Some(id) = self.focused_task.clone() else {
+            return;
+        };
+
+        match tasks::reorder_task_in_column(self.tasks_dir, &id, up) {
+            Ok(()) => {
+                self.refresh_list();
+                self.focused_task = Some(id);
+                self.ensure_focused_task_visible(area, ScrollDirection::Reveal);
+            }
+            Err(err) => {
+                self.status_line = Some(format!("Failed to reorder task: {err}"));
+            }
+        }
+    }
+
     fn delete_focused_task(&mut self) {
         let Some(id) = self.focused_task.clone() else {
             return;
@@ -812,10 +829,7 @@ impl App {
     }
 
     fn visible_tasks(&self) -> Vec<&tasks::TaskDocument> {
-        tasks::tasks_for_list(&self.tasks, &self.active_list)
-            .into_iter()
-            .filter(|t| t.frontmatter.status == self.active_tab)
-            .collect()
+        tasks::tasks_for_list_and_status(&self.tasks, &self.active_list, self.active_tab)
     }
 
     fn focus_next_task(&mut self, area: Rect) {
@@ -1508,7 +1522,7 @@ fn status_bar_rect(area: Rect) -> Rect {
 fn status_bar_message(app: &App) -> String {
     let mut status_msg = app.status_line.clone().unwrap_or_default();
     if app.task_action_mode {
-        let hint = "Action mode: ←/→ move status, b/r/i/s/d jump status, enter=edit esc=cancel";
+        let hint = "Action mode: ←/→ move status, ↑/↓ reorder, b/r/i/s/d jump status, enter=edit esc=cancel";
         status_msg = if status_msg.is_empty() {
             hint.to_string()
         } else {
@@ -2357,12 +2371,8 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
     let mut task_lines = Vec::new();
     let mut task_ranges = Vec::new();
 
-    let visible_tasks: Vec<&tasks::TaskDocument> = app
-        .tasks
-        .iter()
-        .filter(|t| t.frontmatter.list == app.active_list)
-        .filter(|t| t.frontmatter.status == app.active_tab)
-        .collect();
+    let visible_tasks =
+        tasks::tasks_for_list_and_status(&app.tasks, &app.active_list, app.active_tab);
 
     for (task_idx, task) in visible_tasks.iter().enumerate() {
         let start = task_lines.len();
@@ -2450,11 +2460,8 @@ fn task_at_position(
     let line_index = scroll_offset + (y - start_y) as usize;
     let mut current_line = 0usize;
 
-    let visible_tasks: Vec<&tasks::TaskDocument> = tasks
-        .iter()
-        .filter(|t| t.frontmatter.list == active_list)
-        .filter(|t| t.frontmatter.status == active_tab)
-        .collect();
+    let visible_tasks =
+        tasks::tasks_for_list_and_status(tasks, active_list, active_tab);
 
     for (task_idx, task) in visible_tasks.iter().enumerate() {
         let row_count = wrap_for_title_display(&task.frontmatter.title, title_wrap_width(area.width))
@@ -2739,6 +2746,7 @@ mod cli_tests {
                 needs_attention: false,
                 attention_reason: String::new(),
                 attention_from: Vec::new(),
+                sort_order: 0,
             },
             body: String::new(),
         }
