@@ -1298,7 +1298,7 @@ const STATUS_ROW_SELECTED_BG: Color = blue_gray(44);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = blue_gray(40);
 const ENTRY_BG_UNFOCUSED: Color = blue_gray(25);
-const SHELL_BG: Color = blue_gray(25);
+const SHELL_BG: Color = Color::Rgb(0x12, 0x12, 0x18);
 const TEXT_GRAY: Color = blue_gray(192);
 const TEXT_DARK_GRAY: Color = blue_gray(128);
 const HINT_FG: Color = blue_gray(40);
@@ -1351,44 +1351,39 @@ fn rect_x_range(rect: Rect, area_width: u16) -> Option<(usize, usize)> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TabSeamCell {
     ListTab,
-    ListTabOverStatus,
     StatusTab,
     StatusTabUnderList,
     TabSeamFill,
 }
 
-fn tab_seam_cell(
-    in_list: bool,
-    in_status: bool,
-    status_focused: bool,
-    list_focused: bool,
-) -> TabSeamCell {
+fn tab_seam_cell(in_list: bool, in_status: bool) -> TabSeamCell {
     match (in_list, in_status) {
-        (true, true) if status_focused || list_focused => TabSeamCell::StatusTabUnderList,
-        (true, true) => TabSeamCell::ListTabOverStatus,
+        (true, true) => TabSeamCell::StatusTabUnderList,
         (false, true) => TabSeamCell::StatusTab,
         (true, false) => TabSeamCell::ListTab,
         (false, false) => TabSeamCell::TabSeamFill,
     }
 }
 
-fn tab_seam_cell_char(cell: TabSeamCell, entry_focused: bool) -> char {
+fn tab_seam_cell_char(cell: TabSeamCell) -> char {
     match cell {
-        TabSeamCell::ListTab | TabSeamCell::ListTabOverStatus => '▀',
-        TabSeamCell::StatusTab | TabSeamCell::StatusTabUnderList => '▄',
-        TabSeamCell::TabSeamFill if entry_focused => ' ',
-        TabSeamCell::TabSeamFill => '▄',
+        TabSeamCell::ListTab => '▀',
+        TabSeamCell::StatusTab | TabSeamCell::StatusTabUnderList | TabSeamCell::TabSeamFill => '▄',
     }
 }
 
-fn tab_seam_row_bg(status_focused: bool, list_focused: bool) -> Option<Color> {
-    if status_focused {
-        Some(BOARD_BG)
-    } else if list_focused {
-        Some(LIST_ROW_SELECTED_BG)
+fn list_group_seam_bg(list_focused: bool, status_focused: bool) -> Color {
+    if list_focused {
+        LIST_ROW_SELECTED_BG
+    } else if status_focused {
+        BOARD_BG
     } else {
-        None
+        SHELL_BG
     }
+}
+
+fn tab_seam_row_bg(status_focused: bool, list_focused: bool) -> Color {
+    list_group_seam_bg(list_focused, status_focused)
 }
 
 fn tab_seam_cell_style(
@@ -1398,27 +1393,17 @@ fn tab_seam_cell_style(
     list_accent: Color,
     status_accent: Color,
 ) -> Style {
-    let entry_focused = !status_focused && !list_focused;
-    let row_bg = tab_seam_row_bg(status_focused, list_focused);
+    let list_group_bg = list_group_seam_bg(list_focused, status_focused);
     match cell {
         TabSeamCell::ListTab => {
             if status_focused {
                 Style::default().bg(STATUS_ROW_SELECTED_BG).fg(list_accent)
-            } else if entry_focused {
-                Style::default().fg(list_accent)
             } else {
                 Style::default().bg(BOARD_BG).fg(list_accent)
             }
         }
-        TabSeamCell::ListTabOverStatus => Style::default()
-            .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
-            .fg(TAB_SEAM_STATUS_UNDER_LIST_BG),
         TabSeamCell::StatusTab => {
-            if entry_focused {
-                Style::default().fg(status_accent)
-            } else {
-                Style::default().bg(row_bg.unwrap()).fg(status_accent)
-            }
+            Style::default().bg(list_group_bg).fg(status_accent)
         }
         TabSeamCell::StatusTabUnderList => {
             if status_focused {
@@ -1433,11 +1418,9 @@ fn tab_seam_cell_style(
         }
         TabSeamCell::TabSeamFill => {
             if status_focused {
-                Style::default().bg(row_bg.unwrap()).fg(STATUS_ROW_SELECTED_BG)
-            } else if list_focused {
-                Style::default().bg(row_bg.unwrap()).fg(BOARD_BG)
+                Style::default().bg(BOARD_BG).fg(STATUS_ROW_SELECTED_BG)
             } else {
-                Style::default()
+                Style::default().bg(list_group_bg).fg(BOARD_BG)
             }
         }
     }
@@ -1461,13 +1444,7 @@ fn line_from_styled_glyphs(glyphs: Vec<(char, Style)>) -> Line<'static> {
 }
 
 fn list_cap_fill_fg(list_focused: bool, status_focused: bool) -> Color {
-    if list_focused {
-        LIST_ROW_SELECTED_BG
-    } else if status_focused {
-        BOARD_BG
-    } else {
-        SHELL_BG
-    }
+    list_group_seam_bg(list_focused, status_focused)
 }
 
 fn list_cap_line(
@@ -1502,7 +1479,6 @@ fn tab_seam_line(
     status_accent: Color,
 ) -> Line<'static> {
     let width = area_width as usize;
-    let entry_focused = !status_focused && !list_focused;
     let list_range = list_rect.and_then(|rect| rect_x_range(rect, area_width));
     let status_range = status_rect.and_then(|rect| rect_x_range(rect, area_width));
 
@@ -1510,10 +1486,10 @@ fn tab_seam_line(
         .map(|i| {
             let in_list = list_range.is_some_and(|(start, end)| i >= start && i < end);
             let in_status = status_range.is_some_and(|(start, end)| i >= start && i < end);
-            let cell = tab_seam_cell(in_list, in_status, status_focused, list_focused);
+            let cell = tab_seam_cell(in_list, in_status);
             let style =
                 tab_seam_cell_style(cell, status_focused, list_focused, list_accent, status_accent);
-            let ch = tab_seam_cell_char(cell, entry_focused);
+            let ch = tab_seam_cell_char(cell);
             (ch, style)
         })
         .collect();
@@ -1662,9 +1638,19 @@ fn ui(f: &mut Frame, app: &mut App) {
         }
 
         if list_cap_y < content_bottom {
+            let list_group_h = 3.min(content_bottom.saturating_sub(list_cap_y));
+            if list_group_h > 0 {
+                f.render_widget(
+                    Paragraph::new("").style(Style::default().bg(SHELL_BG)),
+                    Rect::new(0, list_cap_y, area.width, list_group_h),
+                );
+            }
+        }
+
+        if status_tabs_y < content_bottom {
             f.render_widget(
-                Paragraph::new("").style(Style::default().bg(SHELL_BG)),
-                Rect::new(0, list_cap_y, area.width, content_bottom.saturating_sub(list_cap_y)),
+                Paragraph::new("").style(Style::default().bg(BOARD_BG)),
+                Rect::new(0, status_tabs_y, area.width, content_bottom.saturating_sub(status_tabs_y)),
             );
         }
     }
@@ -1737,12 +1723,11 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     let tab_seam_y = list_tabs_y + 1;
     if tab_seam_y < content_bottom {
-        if let Some(tab_seam_bg) = tab_seam_row_bg(status_row_focused, list_row_focused) {
-            f.render_widget(
-                Paragraph::new("").style(Style::default().bg(tab_seam_bg)),
-                Rect::new(0, tab_seam_y, area.width, 1),
-            );
-        }
+        let tab_seam_bg = tab_seam_row_bg(status_row_focused, list_row_focused);
+        f.render_widget(
+            Paragraph::new("").style(Style::default().bg(tab_seam_bg)),
+            Rect::new(0, tab_seam_y, area.width, 1),
+        );
 
         let active_list_rect = app
             .lists
@@ -2786,6 +2771,78 @@ mod cli_tests {
     }
 
     #[test]
+    fn list_cap_line_uses_shell_bg_when_entry_focused() {
+        let list_rect = Some(Rect::new(4, 3, 6, 1));
+        let line = list_cap_line(
+            16,
+            list_rect,
+            false,
+            false,
+            LIST_TAB_INACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().count(), 16);
+        assert!(text.chars().all(|ch| ch == '▄'));
+        assert_eq!(line.spans[0].style.fg, Some(SHELL_BG));
+        assert_eq!(line.spans[1].style.fg, Some(LIST_TAB_INACTIVE_BG));
+        assert_eq!(line.spans[2].style.fg, Some(SHELL_BG));
+        assert_eq!(SHELL_BG, Color::Rgb(0x12, 0x12, 0x18));
+    }
+
+    fn tab_seam_style_at(line: &Line, index: usize) -> Style {
+        let mut pos = 0;
+        for span in &line.spans {
+            let len = span.content.chars().count();
+            if index < pos + len {
+                return span.style;
+            }
+            pos += len;
+        }
+        panic!("no span at index {index}");
+    }
+
+    #[test]
+    fn tab_seam_overlap_matches_list_focus_palette_when_entry_focused() {
+        let list_rect = Some(Rect::new(90, 5, 10, 1));
+        let status_rect = Some(Rect::new(85, 7, 20, 1));
+        let line = tab_seam_line(
+            120,
+            list_rect,
+            status_rect,
+            false,
+            false,
+            LIST_TAB_INACTIVE_BG,
+            STATUS_TAB_INACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().nth(90), Some('▄'));
+        let overlap_style = tab_seam_style_at(&line, 90);
+        assert_eq!(overlap_style.fg, Some(TAB_SEAM_STATUS_UNDER_LIST_BG));
+        assert_eq!(overlap_style.bg, Some(LIST_TAB_INACTIVE_BG));
+    }
+
+    #[test]
+    fn tab_seam_fill_matches_list_focus_palette_when_entry_focused() {
+        let line = tab_seam_line(
+            20,
+            None,
+            None,
+            false,
+            false,
+            LIST_TAB_INACTIVE_BG,
+            STATUS_TAB_INACTIVE_BG,
+        );
+
+        let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text.chars().count(), 20);
+        assert!(text.chars().all(|ch| ch == '▄'));
+        assert_eq!(line.spans[0].style.fg, Some(BOARD_BG));
+        assert_eq!(line.spans[0].style.bg, Some(SHELL_BG));
+    }
+
+    #[test]
     fn tab_seam_line_preserves_horizontal_positions() {
         let list_rect = Some(Rect::new(90, 5, 10, 1));
         let status_rect = Some(Rect::new(0, 7, 12, 1));
@@ -2811,19 +2868,14 @@ mod cli_tests {
 
     #[test]
     fn tab_seam_cell_handles_overlap_and_focus() {
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, true, false), false), '▄');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false, true), false), '▄');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true, false, false), true), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, true, false, false), true), '▄');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, false, false), true), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false, true, false), false), '▀');
-        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false, false, false), true), ' ');
-        assert_eq!(tab_seam_cell(false, false, false, false), TabSeamCell::TabSeamFill);
-        assert_eq!(tab_seam_cell(true, false, true, false), TabSeamCell::ListTab);
-        assert_eq!(tab_seam_cell(true, true, true, false), TabSeamCell::StatusTabUnderList);
-        assert_eq!(tab_seam_cell(true, true, false, true), TabSeamCell::StatusTabUnderList);
-        assert_eq!(tab_seam_cell(true, true, false, false), TabSeamCell::ListTabOverStatus);
-        assert_eq!(tab_seam_cell(false, true, true, false), TabSeamCell::StatusTab);
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, true)), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, true)), '▄');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(true, false)), '▀');
+        assert_eq!(tab_seam_cell_char(tab_seam_cell(false, false)), '▄');
+        assert_eq!(tab_seam_cell(false, false), TabSeamCell::TabSeamFill);
+        assert_eq!(tab_seam_cell(true, false), TabSeamCell::ListTab);
+        assert_eq!(tab_seam_cell(true, true), TabSeamCell::StatusTabUnderList);
+        assert_eq!(tab_seam_cell(false, true), TabSeamCell::StatusTab);
     }
 
     #[test]
