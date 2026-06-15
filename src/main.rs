@@ -1275,8 +1275,10 @@ enum ScrollDirection {
     Up,
     Reveal,
 }
-const TAB_ACTIVE_BG: Color = Color::Rgb(70, 70, 140);
-const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
+const STATUS_TAB_ACTIVE_BG: Color = Color::Rgb(70, 70, 140);
+const STATUS_TAB_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
+const LIST_TAB_ACTIVE_BG: Color = Color::Rgb(0x5e, 0x8f, 0x6a);
+const LIST_TAB_INACTIVE_BG: Color = Color::Rgb(0x53, 0x70, 0x5a);
 const fn blue_gray_byte(r: u8) -> u8 {
     let b = (r as u16 * 9 + 6) / 7;
     if b > 255 {
@@ -1301,19 +1303,35 @@ const TEXT_GRAY: Color = blue_gray(192);
 const TEXT_DARK_GRAY: Color = blue_gray(128);
 const HINT_FG: Color = blue_gray(40);
 
-fn tab_accent_color(row_focused: bool) -> Color {
+fn list_tab_accent_color(row_focused: bool) -> Color {
     if row_focused {
-        TAB_ACTIVE_BG
+        LIST_TAB_ACTIVE_BG
     } else {
-        TAB_SELECTED_INACTIVE_BG
+        LIST_TAB_INACTIVE_BG
     }
 }
 
-fn active_tab_style(row_focused: bool) -> Style {
+fn status_tab_accent_color(row_focused: bool) -> Color {
     if row_focused {
-        Style::default().bg(TAB_ACTIVE_BG).fg(Color::White)
+        STATUS_TAB_ACTIVE_BG
     } else {
-        Style::default().bg(TAB_SELECTED_INACTIVE_BG).fg(Color::White)
+        STATUS_TAB_INACTIVE_BG
+    }
+}
+
+fn list_active_tab_style(row_focused: bool) -> Style {
+    if row_focused {
+        Style::default().bg(LIST_TAB_ACTIVE_BG).fg(Color::White)
+    } else {
+        Style::default().bg(LIST_TAB_INACTIVE_BG).fg(Color::White)
+    }
+}
+
+fn status_active_tab_style(row_focused: bool) -> Style {
+    if row_focused {
+        Style::default().bg(STATUS_TAB_ACTIVE_BG).fg(Color::White)
+    } else {
+        Style::default().bg(STATUS_TAB_INACTIVE_BG).fg(Color::White)
     }
 }
 
@@ -1681,7 +1699,7 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     let list_row_focused = app.focus_level == FocusLevel::Lists;
     let status_row_focused = app.focus_level == FocusLevel::Status;
-    let list_accent = tab_accent_color(list_row_focused);
+    let list_accent = list_tab_accent_color(list_row_focused);
     let list_tab_rects = list_tab_rects(area, list_tabs_y, &app.lists, &list_counts);
     if list_cap_y < content_bottom {
         let active_list_rect = app
@@ -1706,7 +1724,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         let is_active_list = entry.display_name == app.active_list;
         let label = list_tab_label(&entry.display_name, list_counts[idx]);
         let style = if is_active_list {
-            active_tab_style(list_row_focused)
+            list_active_tab_style(list_row_focused)
         } else {
             Style::default().fg(TEXT_GRAY)
         };
@@ -1714,7 +1732,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 
     let statuses = tasks::Status::ordered();
-    let status_accent = tab_accent_color(status_row_focused);
+    let status_accent = status_tab_accent_color(status_row_focused);
     let tab_rects = tab_rects(area, status_tabs_y, &tab_counts);
 
     let tab_seam_y = list_tabs_y + 1;
@@ -1754,7 +1772,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         let is_active = *status == app.active_tab;
         let label = tab_label(*status, tab_counts[idx]);
         let style = if is_active {
-            active_tab_style(status_row_focused)
+            status_active_tab_style(status_row_focused)
         } else {
             Style::default().fg(TEXT_GRAY)
         };
@@ -2383,7 +2401,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
         if is_focused && app.task_action_mode {
             task_lines.push(Line::styled(
                 first_line,
-                Style::default().bg(TAB_ACTIVE_BG).fg(Color::White),
+                Style::default().bg(STATUS_TAB_ACTIVE_BG).fg(Color::White),
             ));
         } else {
             task_lines.push(Line::from(first_line));
@@ -2403,7 +2421,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
             if is_focused && app.task_action_mode {
                 task_lines.push(Line::styled(
                     continuation,
-                    Style::default().bg(TAB_ACTIVE_BG).fg(Color::White),
+                    Style::default().bg(STATUS_TAB_ACTIVE_BG).fg(Color::White),
                 ));
             } else {
                 task_lines.push(Line::from(continuation));
@@ -2738,14 +2756,14 @@ mod cli_tests {
             list_rect,
             true,
             false,
-            TAB_ACTIVE_BG,
+            LIST_TAB_ACTIVE_BG,
         );
 
         let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
         assert_eq!(text.chars().count(), 30);
         assert!(text.chars().all(|ch| ch == '▄'));
         assert_eq!(line.spans[0].style.fg, Some(LIST_ROW_SELECTED_BG));
-        assert_eq!(line.spans[1].style.fg, Some(TAB_ACTIVE_BG));
+        assert_eq!(line.spans[1].style.fg, Some(LIST_TAB_ACTIVE_BG));
         assert_eq!(line.spans[2].style.fg, Some(LIST_ROW_SELECTED_BG));
     }
 
@@ -2757,13 +2775,13 @@ mod cli_tests {
             list_rect,
             false,
             true,
-            TAB_SELECTED_INACTIVE_BG,
+            LIST_TAB_INACTIVE_BG,
         );
 
         let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
         assert_eq!(text.chars().count(), 20);
         assert!(text.chars().all(|ch| ch == '▄'));
-        assert_eq!(line.spans[0].style.fg, Some(TAB_SELECTED_INACTIVE_BG));
+        assert_eq!(line.spans[0].style.fg, Some(LIST_TAB_INACTIVE_BG));
         assert_eq!(line.spans[1].style.fg, Some(BOARD_BG));
     }
 
@@ -2777,8 +2795,8 @@ mod cli_tests {
             status_rect,
             false,
             true,
-            TAB_ACTIVE_BG,
-            TAB_SELECTED_INACTIVE_BG,
+            LIST_TAB_ACTIVE_BG,
+            STATUS_TAB_INACTIVE_BG,
         );
 
         let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
