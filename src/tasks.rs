@@ -70,6 +70,10 @@ pub struct TaskFrontmatter {
     #[serde(default)]
     pub list: String,
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +81,45 @@ pub struct TaskFrontmatter {
     pub needs_attention: bool,
     pub attention_reason: String,
     pub attention_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskComment {
+    pub created_at: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTaskOptions<'a> {
+    pub title: &'a str,
+    pub status: Status,
+    pub list: &'a str,
+    pub depends_on: Vec<String>,
+    pub body: &'a str,
+    pub labels: Vec<String>,
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateTaskOptions {
+    pub body: Option<String>,
+    pub append_body: Option<String>,
+    pub status: Option<Status>,
+    pub list: Option<String>,
+    pub add_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListTaskFilters<'a> {
+    pub status: Option<Status>,
+    pub list: Option<&'a str>,
+    pub label: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadyTaskFilters<'a> {
+    pub list: Option<&'a str>,
+    pub label: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +145,9 @@ impl TaskDocument {
         }
         for dep in &self.frontmatter.attention_from {
             validate_task_id(dep)?;
+        }
+        if let Some(parent) = &self.frontmatter.parent {
+            validate_task_id(parent)?;
         }
         Ok(())
     }
@@ -266,7 +312,8 @@ pub fn load_tasks_with_registry(
     Ok((tasks, registry, warnings))
 }
 
-pub fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
+#[cfg(test)]
+fn create_task(tasks_dir: &Path, title: &str) -> Result<TaskDocument> {
     create_task_with_fields(
         tasks_dir,
         title,
@@ -285,18 +332,22 @@ pub fn create_task_with_fields(
     depends_on: Vec<String>,
     body: &str,
 ) -> Result<TaskDocument> {
-    create_task_with_fields_registry(
+    create_task_full(
         tasks_dir,
-        &list_registry_path(tasks_dir),
-        title,
-        status,
-        list,
-        depends_on,
-        body,
+        CreateTaskOptions {
+            title,
+            status,
+            list,
+            depends_on,
+            body,
+            labels: Vec::new(),
+            parent: None,
+        },
     )
 }
 
-pub fn create_task_with_fields_registry(
+#[cfg(test)]
+fn create_task_with_fields_registry(
     tasks_dir: &Path,
     registry_path: &Path,
     title: &str,
@@ -305,7 +356,31 @@ pub fn create_task_with_fields_registry(
     depends_on: Vec<String>,
     body: &str,
 ) -> Result<TaskDocument> {
-    let title = title.trim();
+    create_task_full_registry(
+        tasks_dir,
+        registry_path,
+        CreateTaskOptions {
+            title,
+            status,
+            list,
+            depends_on,
+            body,
+            labels: Vec::new(),
+            parent: None,
+        },
+    )
+}
+
+pub fn create_task_full(tasks_dir: &Path, options: CreateTaskOptions<'_>) -> Result<TaskDocument> {
+    create_task_full_registry(tasks_dir, &list_registry_path(tasks_dir), options)
+}
+
+pub fn create_task_full_registry(
+    tasks_dir: &Path,
+    registry_path: &Path,
+    options: CreateTaskOptions<'_>,
+) -> Result<TaskDocument> {
+    let title = options.title.trim();
     if title.is_empty() {
         bail!("Task title cannot be empty");
     }
@@ -313,9 +388,9 @@ pub fn create_task_with_fields_registry(
     fs::create_dir_all(tasks_dir)?;
 
     let registry = load_list_registry(registry_path)?;
-    let list = resolve_list_name(&registry, list);
+    let list = resolve_list_name(&registry, options.list);
 
-    for dep in &depends_on {
+    for dep in &options.depends_on {
         validate_task_id(dep)?;
         let dep_task = find_task(tasks_dir, dep)?.ok_or_else(|| anyhow!("Dependency `{dep}` not found"))?;
         if dep_task.frontmatter.list != list {
@@ -323,35 +398,61 @@ pub fn create_task_with_fields_registry(
         }
     }
 
+    if let Some(parent) = &options.parent {
+        validate_task_id(parent)?;
+        find_task(tasks_dir, parent)?
+            .ok_or_else(|| anyhow!("Parent task `{parent}` not found"))?;
+    }
+
+    let mut labels = options.labels;
+    labels.sort();
+    labels.dedup();
+
+    let body = body_with_parent_section(options.body, options.parent.as_deref());
+
     let id = generate_unique_id(tasks_dir)?;
     let now = timestamp_string();
     let task = TaskDocument {
         frontmatter: TaskFrontmatter {
             id: id.clone(),
             title: title.to_string(),
-            status,
+            status: options.status,
             list,
-            depends_on,
+            depends_on: options.depends_on,
+            parent: options.parent,
+            labels,
             created_at: now.clone(),
             updated_at: now.clone(),
-            done_at: (status == Status::Done).then_some(now),
+            done_at: (options.status == Status::Done).then_some(now),
             needs_attention: false,
             attention_reason: String::new(),
             attention_from: Vec::new(),
         },
-        body: body.to_string(),
+        body,
     };
 
-    let serialized = serialize_task_markdown(&task)?;
-    let path = task_path(tasks_dir, &id);
-    fs::write(path, serialized)?;
-
+    save_task(tasks_dir, &task)?;
     Ok(task)
 }
 
+fn body_with_parent_section(body: &str, parent: Option<&str>) -> String {
+    let Some(parent) = parent else {
+        return body.to_string();
+    };
+    if body.contains("## Parent") {
+        return body.to_string();
+    }
+    if body.trim().is_empty() {
+        format!("## Parent\n\n- {parent}\n")
+    } else {
+        format!("## Parent\n\n- {parent}\n\n{}", body.trim_start())
+    }
+}
+
 pub fn find_task(tasks_dir: &Path, id: &str) -> Result<Option<TaskDocument>> {
-    validate_task_id(id)?;
-    let path = task_path(tasks_dir, id);
+    let id = resolve_task_id(id)?;
+    validate_task_id(&id)?;
+    let path = task_path(tasks_dir, &id);
     if !path.exists() {
         return Ok(None);
     }
@@ -361,6 +462,218 @@ pub fn find_task(tasks_dir: &Path, id: &str) -> Result<Option<TaskDocument>> {
     let task = parse_task_markdown(&content)
         .with_context(|| format!("Failed parsing task file {}", path.display()))?;
     Ok(Some(task))
+}
+
+pub fn resolve_task_id(input: &str) -> Result<String> {
+    let input = input.trim();
+    if input.is_empty() {
+        bail!("Task id cannot be empty");
+    }
+
+    if let Some(file_name) = Path::new(input).file_name().and_then(|s| s.to_str()) {
+        if let Some(stem) = file_name.strip_suffix(".md") {
+            if stem.len() == 6 && stem.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+                return Ok(stem.to_string());
+            }
+        }
+    }
+
+    Ok(input.to_string())
+}
+
+pub fn parse_status(input: &str) -> Result<Status> {
+    match input {
+        "backlog" => Ok(Status::Backlog),
+        "ready" => Ok(Status::Ready),
+        "in_progress" | "in-progress" | "inprogress" => Ok(Status::InProgress),
+        "stopped" => Ok(Status::Stopped),
+        "done" => Ok(Status::Done),
+        _ => bail!("Invalid status `{input}`. Use backlog|ready|in_progress|stopped|done"),
+    }
+}
+
+pub fn filter_tasks<'a>(
+    tasks: &'a [TaskDocument],
+    filters: &ListTaskFilters<'_>,
+) -> Vec<&'a TaskDocument> {
+    tasks
+        .iter()
+        .filter(|task| {
+            filters
+                .status
+                .is_none_or(|status| task.frontmatter.status == status)
+                && filters
+                    .list
+                    .is_none_or(|list| task.frontmatter.list == list)
+                && filters.label.is_none_or(|label| task.frontmatter.labels.iter().any(|l| l == label))
+        })
+        .collect()
+}
+
+pub fn dependencies_met(task: &TaskDocument, all: &[TaskDocument]) -> bool {
+    task.frontmatter.depends_on.iter().all(|dep| {
+        all.iter()
+            .find(|t| t.frontmatter.id == *dep)
+            .is_some_and(|dep_task| dep_task.frontmatter.status == Status::Done)
+    })
+}
+
+pub fn ready_tasks<'a>(
+    tasks: &'a [TaskDocument],
+    filters: &ReadyTaskFilters<'_>,
+) -> Vec<&'a TaskDocument> {
+    tasks
+        .iter()
+        .filter(|task| {
+            task.frontmatter.status == Status::Ready
+                && dependencies_met(task, tasks)
+                && filters
+                    .list
+                    .is_none_or(|list| task.frontmatter.list == list)
+                && filters
+                    .label
+                    .is_none_or(|label| task.frontmatter.labels.iter().any(|l| l == label))
+        })
+        .collect()
+}
+
+pub fn children_tasks<'a>(tasks: &'a [TaskDocument], parent_id: &str) -> Vec<&'a TaskDocument> {
+    tasks
+        .iter()
+        .filter(|task| task.frontmatter.parent.as_deref() == Some(parent_id))
+        .collect()
+}
+
+pub fn all_labels(tasks: &[TaskDocument]) -> Vec<String> {
+    let mut labels: Vec<String> = tasks
+        .iter()
+        .flat_map(|task| task.frontmatter.labels.iter().cloned())
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+pub fn add_label(tasks_dir: &Path, id: &str, label: &str) -> Result<()> {
+    let label = label.trim();
+    if label.is_empty() {
+        bail!("Label cannot be empty");
+    }
+
+    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    if !task.frontmatter.labels.iter().any(|l| l == label) {
+        task.frontmatter.labels.push(label.to_string());
+        task.frontmatter.labels.sort();
+        task.frontmatter.labels.dedup();
+        task.frontmatter.updated_at = timestamp_string();
+        save_task(tasks_dir, &task)?;
+    }
+    Ok(())
+}
+
+pub fn remove_label(tasks_dir: &Path, id: &str, label: &str) -> Result<()> {
+    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    let before = task.frontmatter.labels.len();
+    task.frontmatter.labels.retain(|l| l != label);
+    if task.frontmatter.labels.len() != before {
+        task.frontmatter.updated_at = timestamp_string();
+        save_task(tasks_dir, &task)?;
+    }
+    Ok(())
+}
+
+pub fn update_task(tasks_dir: &Path, id: &str, options: UpdateTaskOptions) -> Result<TaskDocument> {
+    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    let registry = load_list_registry(&list_registry_path(tasks_dir))?;
+
+    if let Some(body) = options.body {
+        task.body = body;
+    }
+    if let Some(append) = options.append_body {
+        if !task.body.is_empty() && !task.body.ends_with('\n') {
+            task.body.push('\n');
+        }
+        task.body.push_str(&append);
+    }
+    if let Some(status) = options.status {
+        task.frontmatter.status = status;
+        if status == Status::Done {
+            task.frontmatter.done_at = Some(timestamp_string());
+        }
+    }
+    if let Some(list) = options.list {
+        task.frontmatter.list = resolve_list_name(&registry, &list);
+    }
+    for label in options.add_labels {
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        if !task.frontmatter.labels.iter().any(|l| l == label) {
+            task.frontmatter.labels.push(label.to_string());
+        }
+    }
+    task.frontmatter.labels.sort();
+    task.frontmatter.labels.dedup();
+    task.frontmatter.updated_at = timestamp_string();
+    save_task(tasks_dir, &task)?;
+    Ok(task)
+}
+
+pub fn claim_task(tasks_dir: &Path, id: &str) -> Result<()> {
+    move_task(tasks_dir, id, Status::InProgress)
+}
+
+fn comments_path(tasks_dir: &Path, id: &str) -> PathBuf {
+    tasks_dir.join(format!("{id}.comments.jsonl"))
+}
+
+pub fn add_comment(tasks_dir: &Path, id: &str, text: &str) -> Result<TaskComment> {
+    validate_task_id(&resolve_task_id(id)?)?;
+    find_task(tasks_dir, id)?
+        .ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("Comment text cannot be empty");
+    }
+
+    fs::create_dir_all(tasks_dir)?;
+    let comment = TaskComment {
+        created_at: timestamp_string(),
+        text: text.to_string(),
+    };
+    let line = serde_json::to_string(&comment)?;
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(comments_path(tasks_dir, &resolve_task_id(id)?))?;
+    writeln!(file, "{line}")?;
+    Ok(comment)
+}
+
+pub fn list_comments(tasks_dir: &Path, id: &str) -> Result<Vec<TaskComment>> {
+    let id = resolve_task_id(id)?;
+    validate_task_id(&id)?;
+    let path = comments_path(tasks_dir, &id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("Failed reading comments file {}", path.display()))?;
+    let mut comments = Vec::new();
+    for (line_no, line) in content.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let comment: TaskComment = serde_json::from_str(line).with_context(|| {
+            format!("Failed parsing comment on line {} in {}", line_no + 1, path.display())
+        })?;
+        comments.push(comment);
+    }
+    Ok(comments)
 }
 
 pub fn save_task(tasks_dir: &Path, task: &TaskDocument) -> Result<()> {
@@ -373,39 +686,40 @@ pub fn save_task(tasks_dir: &Path, task: &TaskDocument) -> Result<()> {
 }
 
 pub fn add_dependency(tasks_dir: &Path, id: &str, dep_id: &str) -> Result<()> {
-    validate_task_id(id)?;
-    validate_task_id(dep_id)?;
+    let id = resolve_task_id(id)?;
+    let dep_id = resolve_task_id(dep_id)?;
     if id == dep_id {
         bail!("Task cannot depend on itself");
     }
 
-    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
-    let dep_task = find_task(tasks_dir, dep_id)?.ok_or_else(|| anyhow!("Dependency `{dep_id}` not found"))?;
+    let mut task = find_task(tasks_dir, &id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    let dep_task =
+        find_task(tasks_dir, &dep_id)?.ok_or_else(|| anyhow!("Dependency `{dep_id}` not found"))?;
 
     if task.frontmatter.list != dep_task.frontmatter.list {
         bail!("Dependencies must be within the same list");
     }
 
-    if task.frontmatter.depends_on.iter().any(|d| d == dep_id) {
+    if task.frontmatter.depends_on.iter().any(|d| d == &dep_id) {
         return Ok(());
     }
 
-    if would_create_cycle(tasks_dir, id, dep_id)? {
+    if would_create_cycle(tasks_dir, &id, &dep_id)? {
         bail!("Adding dependency `{dep_id}` -> `{id}` creates a cycle");
     }
 
-    task.frontmatter.depends_on.push(dep_id.to_string());
+    task.frontmatter.depends_on.push(dep_id);
     task.frontmatter.updated_at = timestamp_string();
     save_task(tasks_dir, &task)
 }
 
 pub fn remove_dependency(tasks_dir: &Path, id: &str, dep_id: &str) -> Result<()> {
-    validate_task_id(id)?;
-    validate_task_id(dep_id)?;
+    let id = resolve_task_id(id)?;
+    let dep_id = resolve_task_id(dep_id)?;
 
-    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    let mut task = find_task(tasks_dir, &id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
     let before = task.frontmatter.depends_on.len();
-    task.frontmatter.depends_on.retain(|d| d != dep_id);
+    task.frontmatter.depends_on.retain(|d| d != &dep_id);
     if task.frontmatter.depends_on.len() != before {
         task.frontmatter.updated_at = timestamp_string();
         save_task(tasks_dir, &task)?;
@@ -414,9 +728,9 @@ pub fn remove_dependency(tasks_dir: &Path, id: &str, dep_id: &str) -> Result<()>
 }
 
 pub fn move_task(tasks_dir: &Path, id: &str, status: Status) -> Result<()> {
-    validate_task_id(id)?;
+    let id = resolve_task_id(id)?;
 
-    let mut task = find_task(tasks_dir, id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
+    let mut task = find_task(tasks_dir, &id)?.ok_or_else(|| anyhow!("Task `{id}` not found"))?;
     if status == Status::InProgress {
         let all = load_tasks(tasks_dir)?;
         let mut unmet = Vec::new();
@@ -450,7 +764,7 @@ pub fn move_task(tasks_dir: &Path, id: &str, status: Status) -> Result<()> {
     save_task(tasks_dir, &task)?;
 
     if status == Status::Done {
-        mark_dependents_attention(tasks_dir, id)?;
+        mark_dependents_attention(tasks_dir, &id)?;
     }
 
     Ok(())
@@ -478,20 +792,25 @@ pub fn acknowledge_attention(tasks_dir: &Path, id: &str) -> Result<bool> {
 }
 
 pub fn delete_task(tasks_dir: &Path, id: &str) -> Result<Vec<String>> {
-    validate_task_id(id)?;
+    let id = resolve_task_id(&id)?;
+    validate_task_id(&id)?;
 
-    let path = task_path(tasks_dir, id);
+    let path = task_path(tasks_dir, &id);
     if !path.exists() {
         bail!("Task `{id}` not found");
     }
 
     fs::remove_file(&path)?;
+    let comments = comments_path(tasks_dir, &id);
+    if comments.exists() {
+        let _ = fs::remove_file(comments);
+    }
 
     let mut tasks = load_tasks(tasks_dir)?;
     let mut updated_ids = Vec::new();
     for task in &mut tasks {
         let before = task.frontmatter.depends_on.len();
-        task.frontmatter.depends_on.retain(|d| d != id);
+        task.frontmatter.depends_on.retain(|d| d != &id);
         if task.frontmatter.depends_on.len() != before {
             task.frontmatter.updated_at = timestamp_string();
             save_task(tasks_dir, task)?;
@@ -753,6 +1072,118 @@ attention_from: []
         assert_eq!(tasks.len(), 1);
         assert!(warnings.iter().any(|w| w.contains("missing list")));
         assert_eq!(tasks[0].frontmatter.list, DEFAULT_LIST_NAME);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_task_full_sets_labels_parent_and_body() {
+        let dir = temp_tasks_dir();
+        let parent = create_task(&dir, "Parent").expect("parent");
+        let child = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Child",
+                status: Status::Ready,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "## What to build\n\nDo the thing\n",
+                labels: vec!["ready-for-agent".to_string()],
+                parent: Some(parent.frontmatter.id.clone()),
+            },
+        )
+        .expect("child");
+        assert_eq!(child.frontmatter.parent.as_deref(), Some(parent.frontmatter.id.as_str()));
+        assert!(child.frontmatter.labels.contains(&"ready-for-agent".to_string()));
+        assert!(child.body.contains("## Parent"));
+        assert!(child.body.contains("## What to build"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_tasks_respect_dependencies_and_labels() {
+        let dir = temp_tasks_dir();
+        let dep = create_task_with_fields(&dir, "Dep", Status::Ready, DEFAULT_LIST_NAME, Vec::new(), "")
+            .expect("dep");
+        let blocked = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Blocked",
+                status: Status::Ready,
+                list: DEFAULT_LIST_NAME,
+                depends_on: vec![dep.frontmatter.id.clone()],
+                body: "",
+                labels: vec!["ready-for-agent".to_string()],
+                parent: None,
+            },
+        )
+        .expect("blocked");
+        let free = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Free",
+                status: Status::Ready,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: vec!["ready-for-agent".to_string()],
+                parent: None,
+            },
+        )
+        .expect("free");
+        let _blocked = blocked;
+
+        let all = load_tasks(&dir).expect("load");
+        let ready = ready_tasks(
+            &all,
+            &ReadyTaskFilters {
+                list: None,
+                label: Some("ready-for-agent"),
+            },
+        );
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].frontmatter.id, free.frontmatter.id);
+
+        move_task(&dir, &dep.frontmatter.id, Status::Done).expect("finish dep");
+        let all = load_tasks(&dir).expect("reload");
+        let ready = ready_tasks(
+            &all,
+            &ReadyTaskFilters {
+                list: None,
+                label: Some("ready-for-agent"),
+            },
+        );
+        assert_eq!(ready.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comments_and_children_roundtrip() {
+        let dir = temp_tasks_dir();
+        let parent = create_task(&dir, "Parent").expect("parent");
+        let child = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Child",
+                status: Status::Backlog,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: Vec::new(),
+                parent: Some(parent.frontmatter.id.clone()),
+            },
+        )
+        .expect("child");
+        add_comment(&dir, &parent.frontmatter.id, "Plan approved").expect("comment");
+        let comments = list_comments(&dir, &parent.frontmatter.id).expect("list comments");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].text, "Plan approved");
+
+        let all = load_tasks(&dir).expect("load");
+        let children = children_tasks(&all, &parent.frontmatter.id);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].frontmatter.id, child.frontmatter.id);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

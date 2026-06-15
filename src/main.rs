@@ -1,3 +1,4 @@
+mod cli;
 mod tasks;
 
 use std::{
@@ -1137,153 +1138,6 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     Ok(())
 }
 
-fn parse_status(input: &str) -> Result<tasks::Status> {
-    match input {
-        "backlog" => Ok(tasks::Status::Backlog),
-        "ready" => Ok(tasks::Status::Ready),
-        "in_progress" | "in-progress" | "inprogress" => Ok(tasks::Status::InProgress),
-        "stopped" => Ok(tasks::Status::Stopped),
-        "done" => Ok(tasks::Status::Done),
-        _ => anyhow::bail!("Invalid status `{input}`. Use backlog|ready|in_progress|stopped|done"),
-    }
-}
-
-fn cli_help_text() -> &'static str {
-    r#"what - task board TUI and CLI
-
-Usage:
-  what                         Open the interactive board
-  what help                    Show this help
-  what task <command> ...      Manage tasks from the shell
-
-Task commands:
-  add <title...>               Create a task (default list: Inbox)
-  list [--json]                List tasks grouped by status, or as JSON
-  show <id>                    Print full task markdown
-  move <id> <status>           Change task status
-  deps add <id> <dep_id>       Require dep_id to be done before id can start
-  deps rm <id> <dep_id>        Remove a dependency
-  delete <id>                  Delete a task
-
-Statuses (for move):
-  backlog, ready, in_progress, stopped, done
-
-Examples:
-  what task add Buy milk
-  what task list --json
-  what task show a3f9c1
-  what task move a3f9c1 ready
-  what task deps add a3f9c1 b1c2d3
-  what task delete a3f9c1
-
-Tasks live as markdown files in .what/
-"#
-}
-
-fn run_task_cli(args: &[String], tasks_dir: &Path) -> Result<String> {
-    let mut args = args.iter();
-    let mut out = String::new();
-
-    match args.next().map(|s| s.as_str()) {
-        Some("add") => {
-            let title = args.cloned().collect::<Vec<_>>().join(" ");
-            let task = tasks::create_task(tasks_dir, &title)?;
-            out.push_str(&format!("{} {}\n", task.frontmatter.id, task.frontmatter.title));
-        }
-        Some("list") => {
-            let json = args.any(|a| a == "--json");
-            let tasks = tasks::load_tasks(tasks_dir)?;
-            if json {
-                #[derive(Serialize)]
-                struct Row {
-                    id: String,
-                    title: String,
-                    status: tasks::Status,
-                }
-
-                let rows: Vec<Row> = tasks
-                    .iter()
-                    .map(|t| Row {
-                        id: t.frontmatter.id.clone(),
-                        title: t.frontmatter.title.clone(),
-                        status: t.frontmatter.status,
-                    })
-                    .collect();
-                out.push_str(&serde_json::to_string_pretty(&rows)?);
-                out.push('\n');
-            } else {
-                for status in tasks::Status::ordered() {
-                    out.push_str(&format!("{}\n", status.as_header()));
-                    for task in tasks.iter().filter(|t| t.frontmatter.status == status) {
-                        out.push_str(&format!("  {} {}\n", task.frontmatter.id, task.frontmatter.title));
-                    }
-                    out.push('\n');
-                }
-            }
-        }
-        Some("show") => {
-            let Some(id) = args.next() else {
-                anyhow::bail!("Usage: task show <id>");
-            };
-            match tasks::find_task(tasks_dir, id)? {
-                Some(task) => {
-                    let rendered = tasks::serialize_task_markdown(&task)?;
-                    out.push_str(&rendered);
-                }
-                None => anyhow::bail!("Task `{id}` not found"),
-            }
-        }
-        Some("move") => {
-            let Some(id) = args.next() else {
-                anyhow::bail!("Usage: task move <id> <status>");
-            };
-            let Some(status) = args.next() else {
-                anyhow::bail!("Usage: task move <id> <status>");
-            };
-            let status = parse_status(status)?;
-            tasks::move_task(tasks_dir, id, status)?;
-            out.push_str(&format!("Moved {id} to {}\n", status.as_header()));
-        }
-        Some("deps") => {
-            let Some(sub) = args.next() else {
-                anyhow::bail!("Usage: task deps <add|rm> <id> <dep_id>");
-            };
-            let Some(id) = args.next() else {
-                anyhow::bail!("Usage: task deps <add|rm> <id> <dep_id>");
-            };
-            let Some(dep_id) = args.next() else {
-                anyhow::bail!("Usage: task deps <add|rm> <id> <dep_id>");
-            };
-            match sub.as_str() {
-                "add" => {
-                    tasks::add_dependency(tasks_dir, id, dep_id)?;
-                    out.push_str(&format!("Added dependency {dep_id} -> {id}\n"));
-                }
-                "rm" => {
-                    tasks::remove_dependency(tasks_dir, id, dep_id)?;
-                    out.push_str(&format!("Removed dependency {dep_id} from {id}\n"));
-                }
-                _ => anyhow::bail!("Usage: task deps <add|rm> <id> <dep_id>"),
-            }
-        }
-        Some("delete") => {
-            let Some(id) = args.next() else {
-                anyhow::bail!("Usage: task delete <id>");
-            };
-            let updated = tasks::delete_task(tasks_dir, id)?;
-            if updated.is_empty() {
-                out.push_str("Deleted task\n");
-            } else {
-                out.push_str(&format!("Deleted task (updated {} dependent tasks)\n", updated.len()));
-            }
-        }
-        Some(cmd) => anyhow::bail!("Unknown task command `{cmd}`"),
-        None => anyhow::bail!("Usage: task <add|list|show|move|deps|delete> ..."),
-    }
-
-    Ok(out)
-}
-
 fn try_cli_mode() -> Result<bool> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -1292,19 +1146,11 @@ fn try_cli_mode() -> Result<bool> {
 
     match args[0].as_str() {
         "help" | "--help" | "-h" => {
-            print!("{}", cli_help_text());
+            print!("{}", cli::help_text());
             process::exit(0);
         }
-        "task" => {
-            if matches!(
-                args.get(1).map(String::as_str),
-                Some("help") | Some("--help") | Some("-h")
-            ) {
-                print!("{}", cli_help_text());
-                process::exit(0);
-            }
-
-            let output = run_task_cli(&args[1..], Path::new(tasks::WHAT_DIR))?;
+        cmd if cli::is_cli_command(cmd) => {
+            let output = cli::run(&args, Path::new(tasks::WHAT_DIR))?;
             print!("{output}");
             process::exit(0);
         }
@@ -2456,47 +2302,47 @@ mod cli_tests {
     fn cli_add_list_json_show_move_deps_delete_flow() {
         let dir = temp_tasks_dir();
 
-        let added = run_task_cli(&["add".to_string(), "Alpha".to_string()], &dir).expect("add");
+        let added = cli::run(&["add".to_string(), "Alpha".to_string()], &dir).expect("add");
         let id = added.split_whitespace().next().expect("id").to_string();
         assert_eq!(id.len(), 6);
 
-        let list_json = run_task_cli(&["list".to_string(), "--json".to_string()], &dir).expect("list");
+        let list_json = cli::run(&["list".to_string(), "--json".to_string()], &dir).expect("list");
         let parsed: serde_json::Value = serde_json::from_str(&list_json).expect("json parse");
         assert!(parsed.as_array().expect("array").iter().any(|row| row["id"] == id));
 
-        let shown = run_task_cli(&["show".to_string(), id.clone()], &dir).expect("show");
+        let shown = cli::run(&["show".to_string(), id.clone()], &dir).expect("show");
         assert!(shown.contains("title: Alpha"));
 
-        run_task_cli(
+        cli::run(
             &["move".to_string(), id.clone(), "in_progress".to_string()],
             &dir,
         )
         .expect("move in progress");
 
-        let dep_added = run_task_cli(&["add".to_string(), "Dep".to_string()], &dir).expect("add dep task");
+        let dep_added = cli::run(&["add".to_string(), "Dep".to_string()], &dir).expect("add dep task");
         let dep_id = dep_added.split_whitespace().next().expect("dep id").to_string();
 
-        run_task_cli(
+        cli::run(
             &["deps".to_string(), "add".to_string(), id.clone(), dep_id.clone()],
             &dir,
         )
         .expect("deps add");
 
-        let blocked = run_task_cli(
+        let blocked = cli::run(
             &["move".to_string(), id.clone(), "in_progress".to_string()],
             &dir,
         );
         assert!(blocked.is_err());
 
-        run_task_cli(
+        cli::run(
             &["move".to_string(), dep_id.clone(), "done".to_string()],
             &dir,
         )
         .expect("finish dep");
 
-        run_task_cli(&["delete".to_string(), dep_id.clone()], &dir).expect("delete dep");
+        cli::run(&["delete".to_string(), dep_id.clone()], &dir).expect("delete dep");
 
-        let shown_after = run_task_cli(&["show".to_string(), id.clone()], &dir).expect("show after");
+        let shown_after = cli::run(&["show".to_string(), id.clone()], &dir).expect("show after");
         assert!(shown_after.contains("depends_on: []") || shown_after.contains("depends_on:\n"));
         let task_after = tasks::find_task(&dir, &id).expect("find ok").expect("exists");
         assert!(!task_after.frontmatter.depends_on.iter().any(|d| d == &dep_id));
@@ -2505,23 +2351,63 @@ mod cli_tests {
     }
 
     #[test]
+    fn cli_deps_lists_task_dependencies() {
+        let dir = temp_tasks_dir();
+
+        let task_out = cli::run(&["add".to_string(), "Blocked".to_string()], &dir).expect("add task");
+        let id = task_out.split_whitespace().next().expect("id").to_string();
+
+        let dep_out = cli::run(&["add".to_string(), "Prerequisite".to_string()], &dir).expect("add dep");
+        let dep_id = dep_out.split_whitespace().next().expect("dep id").to_string();
+
+        cli::run(
+            &[
+                "deps".to_string(),
+                "add".to_string(),
+                id.clone(),
+                dep_id.clone(),
+            ],
+            &dir,
+        )
+        .expect("deps add");
+
+        let listed = cli::run(&["deps".to_string(), id.clone()], &dir).expect("deps list");
+        assert!(listed.contains(&format!("{dep_id} Prerequisite")));
+        assert!(listed.contains(&id));
+
+        let listed_json = cli::run(
+            &["deps".to_string(), id.clone(), "--json".to_string()],
+            &dir,
+        )
+        .expect("deps list json");
+        let parsed: serde_json::Value = serde_json::from_str(listed_json.trim()).expect("json parse");
+        assert_eq!(parsed["id"], id);
+        assert_eq!(parsed["depends_on"][0]["id"], dep_id);
+
+        let empty = cli::run(&["deps".to_string(), dep_id.clone()], &dir).expect("deps empty");
+        assert!(empty.contains("(no dependencies)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cli_help_includes_commands() {
-        let help = cli_help_text();
-        assert!(help.contains("what task add"));
-        assert!(help.contains("what task list"));
-        assert!(help.contains("what task show"));
-        assert!(help.contains("what task move"));
-        assert!(help.contains("what task deps"));
-        assert!(help.contains("what task delete"));
+        let help = cli::help_text();
+        assert!(help.contains("what add"));
+        assert!(help.contains("what list"));
+        assert!(help.contains("what show"));
+        assert!(help.contains("what move"));
+        assert!(help.contains("what deps"));
+        assert!(help.contains("what delete"));
         assert!(help.contains("in_progress"));
     }
 
     #[test]
     fn cli_usage_errors() {
         let dir = temp_tasks_dir();
-        assert!(run_task_cli(&[], &dir).is_err());
-        assert!(run_task_cli(&["move".to_string()], &dir).is_err());
-        assert!(run_task_cli(&["deps".to_string(), "add".to_string()], &dir).is_err());
+        assert!(cli::run(&[], &dir).is_err());
+        assert!(cli::run(&["move".to_string()], &dir).is_err());
+        assert!(cli::run(&["deps".to_string(), "add".to_string()], &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2578,6 +2464,8 @@ mod cli_tests {
                 status,
                 list: tasks::DEFAULT_LIST_NAME.to_string(),
                 depends_on: Vec::new(),
+                parent: None,
+                labels: Vec::new(),
                 created_at: "unix:0".to_string(),
                 updated_at: "unix:0".to_string(),
                 done_at: None,
