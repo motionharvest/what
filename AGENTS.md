@@ -38,10 +38,21 @@ Full command reference: **`what help`**
 ## Storage
 
 - Tasks: `.what/<id>.md` (YAML frontmatter + markdown body)
-- Lists registry: `.what/.lists`
+- Lists registry: `.what/.lists` (`slug DisplayName` per line; default `default Inbox`)
 - Comments: `.what/<id>.comments.jsonl`
+- Optional TUI prompt override: `.what.json` (`{"prompt":"Task:"}`)
 
 Domain glossary: **`CONTEXT.md`**
+
+## Architecture
+
+| Module | Role |
+|--------|------|
+| `src/main.rs` | TUI (`ratatui` + `crossterm`), focus/scroll, filesystem watch refresh |
+| `src/cli.rs` | CLI parsing and output (`what help` is source of truth for flags) |
+| `src/tasks.rs` | Task/list load/save, deps, labels, comments, status transitions |
+
+External CLI edits while the TUI is open refresh via `notify` on `.what/` (debounced).
 
 ## Build and test
 
@@ -50,7 +61,38 @@ cargo build
 cargo test
 ```
 
+Run the board: `what` (no args). Run CLI: `what <command>` or `cargo run -- <command>`.
+
 ## TUI
 
-- Run `what` with no args for the interactive board
-- External CLI edits refresh the open board via filesystem watch (`notify` on `.what/`)
+Three focus levels (see status bar hints):
+
+| Level | Enter from | Keys |
+|-------|------------|------|
+| **Entry** | default | type to create; ↓ (empty input) → Lists |
+| **Lists** | ↓ from Entry | tab/←/→ switch list; ↓ → Status; esc → Entry |
+| **Status** | ↓ from Lists | tab/←/→ switch status tab; ↑/↓ move task focus; esc → Lists |
+
+Task board behavior:
+
+- Filtered by **active list** + **active status tab**
+- **Scrollable** task list: ↑/↓ scroll one task at a time when the next/previous row is off screen; column header stays fixed
+- Scroll resets when switching list or status tab
+- Click a task → action mode; click again → external editor (`VISUAL` / `EDITOR`, else `micro` or `nano`)
+- `a` action mode, `v` details modal, `Delete` delete task, `F2` structured entry form
+- Tasks with completed dependencies show `!` until clicked (acknowledge)
+
+Action mode (focused task): ←/→ step status, `b/r/i/s/d` jump status, Enter edit, Esc cancel.
+
+## Conventions
+
+- Task IDs are 6-char hex; never hand-assign
+- Default list is **Inbox** when `list:` is missing or unknown
+- Dependencies must stay within the same list; `in_progress` is blocked until deps are `done`
+- Prefer `--json` / `--silent` in scripts; use `--body-file` for slice bodies
+- Do not treat `.what/` as generated — tasks are the source of truth
+
+## Pointers
+
+- Full CLI: `what help`
+- Domain terms: `CONTEXT.md`
