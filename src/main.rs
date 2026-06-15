@@ -1278,6 +1278,8 @@ enum ScrollDirection {
 const TAB_ACTIVE_BG: Color = Color::Rgb(70, 70, 140);
 const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
 const BOARD_BG: Color = Color::Rgb(28, 28, 36);
+const BOARD_ROW_DIVIDER_FG: Color = Color::Rgb(42, 42, 52);
+const BOARD_ROW_DIVIDER_FG_FOCUSED: Color = Color::Rgb(62, 62, 82);
 const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
 const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
@@ -2283,6 +2285,16 @@ fn tab_at_position(area: Rect, tabs_y: u16, counts: &[usize], x: u16, y: u16) ->
     None
 }
 
+fn task_row_divider_line(width: u16, board_focused: bool) -> Line<'static> {
+    let fg = if board_focused {
+        BOARD_ROW_DIVIDER_FG_FOCUSED
+    } else {
+        BOARD_ROW_DIVIDER_FG
+    };
+    let divider: String = std::iter::repeat_n('─', width as usize).collect();
+    Line::styled(divider, Style::default().fg(fg))
+}
+
 fn task_line_height_at(ranges: &[TaskLineRange], line_index: usize) -> usize {
     ranges
         .iter()
@@ -2293,6 +2305,8 @@ fn task_line_height_at(ranges: &[TaskLineRange], line_index: usize) -> usize {
 }
 
 fn build_board_content(app: &App, area_width: u16) -> BoardContent {
+    let board_focused =
+        app.focus_level == FocusLevel::Lists || app.focus_level == FocusLevel::Status;
     let date_header = if app.active_tab == tasks::Status::Done {
         "done on"
     } else {
@@ -2309,18 +2323,20 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
             date_w = BOARD_DATE_WIDTH,
             detailed_w = BOARD_DETAILED_WIDTH,
         )),
-        Line::from(""),
+        task_row_divider_line(area_width, board_focused),
     ];
 
     let mut task_lines = Vec::new();
     let mut task_ranges = Vec::new();
 
-    for task in app
+    let visible_tasks: Vec<&tasks::TaskDocument> = app
         .tasks
         .iter()
         .filter(|t| t.frontmatter.list == app.active_list)
         .filter(|t| t.frontmatter.status == app.active_tab)
-    {
+        .collect();
+
+    for (task_idx, task) in visible_tasks.iter().enumerate() {
         let start = task_lines.len();
         let is_focused = app.focused_task.as_deref() == Some(task.frontmatter.id.as_str());
         let mut prefix = "  ";
@@ -2385,6 +2401,10 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
             start,
             end: task_lines.len(),
         });
+
+        if task_idx + 1 < visible_tasks.len() {
+            task_lines.push(task_row_divider_line(area_width, board_focused));
+        }
     }
 
     BoardContent {
@@ -2416,11 +2436,13 @@ fn task_at_position(
     let line_index = scroll_offset + (y - start_y) as usize;
     let mut current_line = 0usize;
 
-    for task in tasks
+    let visible_tasks: Vec<&tasks::TaskDocument> = tasks
         .iter()
         .filter(|t| t.frontmatter.list == active_list)
         .filter(|t| t.frontmatter.status == active_tab)
-    {
+        .collect();
+
+    for (task_idx, task) in visible_tasks.iter().enumerate() {
         let row_count = wrap_for_title_display(&task.frontmatter.title, title_wrap_width(area.width))
             .len()
             .max(1);
@@ -2428,6 +2450,9 @@ fn task_at_position(
             return Some(task.frontmatter.id.clone());
         }
         current_line += row_count;
+        if task_idx + 1 < visible_tasks.len() {
+            current_line += 1;
+        }
     }
     None
 }
@@ -2782,7 +2807,7 @@ mod cli_tests {
         let board_y = 10;
         let header_rows = 2;
         let first_task_y = board_y + header_rows;
-        let second_task_y = first_task_y + 1;
+        let second_task_y = first_task_y + 2;
 
         let task_list = vec![
             sample_task("aaaaaa", "First", tasks::Status::Backlog),
@@ -2863,7 +2888,7 @@ mod cli_tests {
                 board_y,
                 tasks::DEFAULT_LIST_NAME,
                 tasks::Status::Backlog,
-                1,
+                2,
                 0,
                 first_task_y
             ),
@@ -2876,7 +2901,7 @@ mod cli_tests {
                 board_y,
                 tasks::DEFAULT_LIST_NAME,
                 tasks::Status::Backlog,
-                1,
+                3,
                 0,
                 first_task_y + 1
             ),
@@ -2914,11 +2939,11 @@ mod cli_tests {
         };
 
         app.ensure_focused_task_visible(area, ScrollDirection::Down);
-        assert_eq!(app.task_scroll_offset, 1);
+        assert_eq!(app.task_scroll_offset, 3);
 
         app.focused_task = Some("id0001".to_string());
-        app.task_scroll_offset = 2;
+        app.task_scroll_offset = 4;
         app.ensure_focused_task_visible(area, ScrollDirection::Up);
-        assert_eq!(app.task_scroll_offset, 1);
+        assert_eq!(app.task_scroll_offset, 2);
     }
 }
