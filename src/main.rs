@@ -1615,6 +1615,11 @@ fn ui(f: &mut Frame, app: &mut App) {
     let list_tab_rects = list_tab_rects(area, list_tabs_y, &app.lists, &list_counts);
     let list_cap_y = list_tabs_y.saturating_sub(1);
     if list_cap_y < content_bottom {
+        f.render_widget(
+            Paragraph::new("").style(Style::default().bg(Color::Black)),
+            Rect::new(0, list_cap_y, area.width, 1),
+        );
+
         if let Some(active_idx) = app
             .lists
             .iter()
