@@ -1293,6 +1293,7 @@ const fn blue_gray(r: u8) -> Color {
 const BOARD_BG: Color = blue_gray(28);
 const BOARD_ROW_DIVIDER_FG: Color = blue_gray(42);
 const BOARD_ROW_DIVIDER_FG_FOCUSED: Color = blue_gray(62);
+const TASK_ROW_NAV_FOCUS_BG: Color = Color::Rgb(0x3C, 0x3C, 0x4A);
 const LIST_ROW_SELECTED_BG: Color = blue_gray(34);
 const STATUS_ROW_SELECTED_BG: Color = blue_gray(44);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
@@ -2300,6 +2301,18 @@ fn tab_at_position(area: Rect, tabs_y: u16, counts: &[usize], x: u16, y: u16) ->
     None
 }
 
+fn task_row_style(is_focused: bool, action_mode: bool) -> Style {
+    if is_focused && action_mode {
+        Style::default()
+            .bg(STATUS_TAB_ACTIVE_BG)
+            .fg(Color::White)
+    } else if is_focused {
+        Style::default().bg(TASK_ROW_NAV_FOCUS_BG)
+    } else {
+        Style::default()
+    }
+}
+
 fn task_row_divider_line(width: u16, board_focused: bool) -> Line<'static> {
     let fg = if board_focused {
         BOARD_ROW_DIVIDER_FG_FOCUSED
@@ -2354,12 +2367,12 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
     for (task_idx, task) in visible_tasks.iter().enumerate() {
         let start = task_lines.len();
         let is_focused = app.focused_task.as_deref() == Some(task.frontmatter.id.as_str());
-        let mut prefix = "  ";
-        if is_focused {
-            prefix = "> ";
-        } else if task.frontmatter.needs_attention {
-            prefix = "! ";
-        }
+        let row_style = task_row_style(is_focused, app.task_action_mode);
+        let prefix = if !is_focused && task.frontmatter.needs_attention {
+            "! "
+        } else {
+            "  "
+        };
 
         let date_value = if app.active_tab == tasks::Status::Done {
             task.frontmatter.done_at.as_deref().unwrap_or(&task.frontmatter.updated_at)
@@ -2381,14 +2394,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
             detailed_w = BOARD_DETAILED_WIDTH,
         );
 
-        if is_focused && app.task_action_mode {
-            task_lines.push(Line::styled(
-                first_line,
-                Style::default().bg(STATUS_TAB_ACTIVE_BG).fg(Color::White),
-            ));
-        } else {
-            task_lines.push(Line::from(first_line));
-        }
+        task_lines.push(Line::styled(first_line, row_style));
 
         for segment in wrapped_title.iter().skip(1) {
             let continuation = format!(
@@ -2401,14 +2407,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
                 date_w = BOARD_DATE_WIDTH,
                 detailed_w = BOARD_DETAILED_WIDTH,
             );
-            if is_focused && app.task_action_mode {
-                task_lines.push(Line::styled(
-                    continuation,
-                    Style::default().bg(STATUS_TAB_ACTIVE_BG).fg(Color::White),
-                ));
-            } else {
-                task_lines.push(Line::from(continuation));
-            }
+            task_lines.push(Line::styled(continuation, row_style));
         }
 
         task_ranges.push(TaskLineRange {
@@ -2663,6 +2662,20 @@ mod cli_tests {
         assert!(cli::run(&["move".to_string()], &dir).is_err());
         assert!(cli::run(&["deps".to_string(), "add".to_string()], &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_row_style_uses_subtle_purple_for_keyboard_nav() {
+        let nav = task_row_style(true, false);
+        assert_eq!(nav.bg, Some(TASK_ROW_NAV_FOCUS_BG));
+        assert_eq!(nav.fg, None);
+
+        let action = task_row_style(true, true);
+        assert_eq!(action.bg, Some(STATUS_TAB_ACTIVE_BG));
+        assert_eq!(action.fg, Some(Color::White));
+
+        let normal = task_row_style(false, false);
+        assert_eq!(normal.bg, None);
     }
 
     #[test]
