@@ -1285,6 +1285,7 @@ const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
 const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
 const ENTRY_BG_UNFOCUSED: Color = Color::Rgb(25, 25, 25);
+const SHELL_BG: Color = Color::Rgb(25, 25, 25);
 
 fn tab_accent_color(row_focused: bool) -> Color {
     if row_focused {
@@ -1433,7 +1434,7 @@ fn list_cap_fill_fg(list_focused: bool, status_focused: bool) -> Color {
     } else if status_focused {
         BOARD_BG
     } else {
-        Color::Black
+        SHELL_BG
     }
 }
 
@@ -1613,10 +1614,28 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 
     let list_tabs_y = metrics.list_tabs_y;
+    let list_cap_y = list_tabs_y.saturating_sub(1);
     let status_tabs_y = metrics.status_tabs_y;
     let board_y = metrics.board_y;
     let board_height = content_bottom.saturating_sub(board_y);
     let board_focused = app.focus_level == FocusLevel::Lists || app.focus_level == FocusLevel::Status;
+
+    if input_focused {
+        let entry_pad_y = hint_y + 1;
+        if entry_pad_y < list_cap_y && entry_pad_y < content_bottom {
+            f.render_widget(
+                Paragraph::new("").style(Style::default().bg(Color::Black)),
+                Rect::new(0, entry_pad_y, area.width, list_cap_y.saturating_sub(entry_pad_y)),
+            );
+        }
+
+        if list_cap_y < content_bottom {
+            f.render_widget(
+                Paragraph::new("").style(Style::default().bg(SHELL_BG)),
+                Rect::new(0, list_cap_y, area.width, content_bottom.saturating_sub(list_cap_y)),
+            );
+        }
+    }
 
     if board_focused && list_tabs_y < content_bottom {
         let board_focus_height = (board_y + board_height).saturating_sub(list_tabs_y);
@@ -1650,7 +1669,6 @@ fn ui(f: &mut Frame, app: &mut App) {
     let status_row_focused = app.focus_level == FocusLevel::Status;
     let list_accent = tab_accent_color(list_row_focused);
     let list_tab_rects = list_tab_rects(area, list_tabs_y, &app.lists, &list_counts);
-    let list_cap_y = list_tabs_y.saturating_sub(1);
     if list_cap_y < content_bottom {
         let active_list_rect = app
             .lists
