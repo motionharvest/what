@@ -16,3 +16,6 @@
 - **Dependency Block**: The condition where a Task cannot be moved to `in_progress` because one or more dependencies are not `done`.
 - **Needs Attention**: A persisted flag on a dependent Task indicating a dependency completed and the Task should be visibly highlighted until acknowledged by click.
 - **Acknowledge**: User click action that clears a Task's `Needs Attention` indication.
+- **Label**: A triage tag on a Task (`labels:` in frontmatter). Agent slices commonly use `ready-for-agent` or `needs-human`.
+- **Parent**: Optional link to a parent Task (`parent:` in frontmatter). Child tasks can be listed with `what children <id>`.
+- **Comment**: Append-only notes on a Task, stored in `.what/<id>.comments.jsonl` (not in the task markdown body).
