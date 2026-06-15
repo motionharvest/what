@@ -332,7 +332,7 @@ impl App {
         if tasks::create_task_with_fields(
             self.tasks_dir,
             task,
-            tasks::Status::Backlog,
+            self.active_tab,
             &self.active_list,
             Vec::new(),
             "",
@@ -353,7 +353,7 @@ impl App {
         self.entry_form = Some(EntryForm {
             title: self.task.trim().to_string(),
             title_cursor: self.task.trim().len(),
-            status: tasks::Status::Backlog,
+            status: self.active_tab,
             depends_on: String::new(),
             depends_on_cursor: 0,
             notes: String::new(),
@@ -2556,6 +2556,47 @@ mod cli_tests {
         dir.push(suffix);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn submit_creates_task_in_active_tab() {
+        let dir = temp_tasks_dir();
+        let tasks_dir: &'static Path = Box::leak(dir.into_boxed_path());
+        let mut app = App {
+            prompt: "Task:".to_string(),
+            task: "Active tab task".to_string(),
+            task_cursor: 0,
+            sent_at: None,
+            tasks: Vec::new(),
+            lists: vec![tasks::ListEntry {
+                slug: "inbox".to_string(),
+                display_name: tasks::DEFAULT_LIST_NAME.to_string(),
+            }],
+            active_list: tasks::DEFAULT_LIST_NAME.to_string(),
+            list_load_warnings: Vec::new(),
+            status_line: None,
+            tasks_dir,
+            focused_task: None,
+            task_action_mode: false,
+            blocked_modal: None,
+            detail_task_id: None,
+            entry_form: None,
+            active_tab: tasks::Status::InProgress,
+            focus_level: FocusLevel::Entry,
+            task_scroll_offset: 0,
+        };
+
+        app.submit();
+        app.refresh_list();
+
+        let created = app
+            .tasks
+            .iter()
+            .find(|task| task.frontmatter.title == "Active tab task")
+            .expect("created task");
+        assert_eq!(created.frontmatter.status, tasks::Status::InProgress);
+
+        let _ = std::fs::remove_dir_all(tasks_dir);
     }
 
     #[test]
