@@ -1407,9 +1407,7 @@ fn tab_seam_cell_style(
         }
         TabSeamCell::StatusTabUnderList => {
             if status_focused {
-                Style::default()
-                    .bg(TAB_SEAM_STATUS_UNDER_LIST_BG)
-                    .fg(status_accent)
+                Style::default().bg(list_accent).fg(status_accent)
             } else {
                 Style::default()
                     .bg(list_accent)
@@ -2820,6 +2818,25 @@ mod cli_tests {
         assert_eq!(text.chars().nth(90), Some('▄'));
         let overlap_style = tab_seam_style_at(&line, 90);
         assert_eq!(overlap_style.fg, Some(TAB_SEAM_STATUS_UNDER_LIST_BG));
+        assert_eq!(overlap_style.bg, Some(LIST_TAB_INACTIVE_BG));
+    }
+
+    #[test]
+    fn tab_seam_overlap_uses_list_green_bg_when_status_focused() {
+        let list_rect = Some(Rect::new(90, 5, 10, 1));
+        let status_rect = Some(Rect::new(85, 7, 20, 1));
+        let line = tab_seam_line(
+            120,
+            list_rect,
+            status_rect,
+            true,
+            false,
+            LIST_TAB_INACTIVE_BG,
+            STATUS_TAB_ACTIVE_BG,
+        );
+
+        let overlap_style = tab_seam_style_at(&line, 90);
+        assert_eq!(overlap_style.fg, Some(STATUS_TAB_ACTIVE_BG));
         assert_eq!(overlap_style.bg, Some(LIST_TAB_INACTIVE_BG));
     }
 
