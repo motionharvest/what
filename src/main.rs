@@ -1277,15 +1277,29 @@ enum ScrollDirection {
 }
 const TAB_ACTIVE_BG: Color = Color::Rgb(70, 70, 140);
 const TAB_SELECTED_INACTIVE_BG: Color = Color::Rgb(45, 45, 95);
-const BOARD_BG: Color = Color::Rgb(28, 28, 36);
-const BOARD_ROW_DIVIDER_FG: Color = Color::Rgb(42, 42, 52);
-const BOARD_ROW_DIVIDER_FG_FOCUSED: Color = Color::Rgb(62, 62, 82);
-const LIST_ROW_SELECTED_BG: Color = Color::Rgb(34, 34, 46);
-const STATUS_ROW_SELECTED_BG: Color = Color::Rgb(44, 44, 58);
+const fn blue_gray_byte(r: u8) -> u8 {
+    let b = (r as u16 * 9 + 6) / 7;
+    if b > 255 {
+        255
+    } else {
+        b as u8
+    }
+}
+const fn blue_gray(r: u8) -> Color {
+    Color::Rgb(r, r, blue_gray_byte(r))
+}
+const BOARD_BG: Color = blue_gray(28);
+const BOARD_ROW_DIVIDER_FG: Color = blue_gray(42);
+const BOARD_ROW_DIVIDER_FG_FOCUSED: Color = blue_gray(62);
+const LIST_ROW_SELECTED_BG: Color = blue_gray(34);
+const STATUS_ROW_SELECTED_BG: Color = blue_gray(44);
 const TAB_SEAM_STATUS_UNDER_LIST_BG: Color = Color::Rgb(0x2D, 0x2D, 0x5F);
-const ENTRY_BG_FOCUSED: Color = Color::Rgb(40, 40, 40);
-const ENTRY_BG_UNFOCUSED: Color = Color::Rgb(25, 25, 25);
-const SHELL_BG: Color = Color::Rgb(25, 25, 25);
+const ENTRY_BG_FOCUSED: Color = blue_gray(40);
+const ENTRY_BG_UNFOCUSED: Color = blue_gray(25);
+const SHELL_BG: Color = blue_gray(25);
+const TEXT_GRAY: Color = blue_gray(192);
+const TEXT_DARK_GRAY: Color = blue_gray(128);
+const HINT_FG: Color = blue_gray(40);
 
 fn tab_accent_color(row_focused: bool) -> Color {
     if row_focused {
@@ -1544,7 +1558,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
 
     let status_msg = status_bar_message(app);
     f.render_widget(
-        Paragraph::new(status_msg).style(Style::default().bg(Color::Black).fg(Color::Gray)),
+        Paragraph::new(status_msg).style(Style::default().bg(Color::Black).fg(TEXT_GRAY)),
         status_bar_rect(area),
     );
 }
@@ -1567,7 +1581,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     let prompt_style = if input_focused {
         Style::default().bg(Color::Black).fg(Color::White)
     } else {
-        Style::default().bg(Color::Black).fg(Color::Gray)
+        Style::default().bg(Color::Black).fg(TEXT_GRAY)
     };
     f.render_widget(
         Paragraph::new(app.prompt.as_str()).style(prompt_style),
@@ -1583,7 +1597,7 @@ fn ui(f: &mut Frame, app: &mut App) {
     let input_style = if input_focused {
         Style::default().bg(ENTRY_BG_FOCUSED)
     } else {
-        Style::default().bg(ENTRY_BG_UNFOCUSED).fg(Color::DarkGray)
+        Style::default().bg(ENTRY_BG_UNFOCUSED).fg(TEXT_DARK_GRAY)
     };
     let wrap_width = input_wrap_width(metrics.input_width) as usize;
     let input_lines = wrap_for_input_display(&app.task, wrap_width);
@@ -1606,7 +1620,7 @@ fn ui(f: &mut Frame, app: &mut App) {
             Paragraph::new(hint).style(
                 Style::default()
                     .bg(Color::Black)
-                    .fg(Color::Rgb(40, 40, 40))
+                    .fg(HINT_FG)
                     .add_modifier(Modifier::ITALIC),
             ),
             Rect::new(hint_x, hint_y, hint_width.min(area.width.saturating_sub(HEADER_PAD_X * 2)), 1),
@@ -1694,7 +1708,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         let style = if is_active_list {
             active_tab_style(list_row_focused)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(TEXT_GRAY)
         };
         f.render_widget(Paragraph::new(label).style(style), list_tab_rects[idx]);
     }
@@ -1742,7 +1756,7 @@ fn ui(f: &mut Frame, app: &mut App) {
         let style = if is_active {
             active_tab_style(status_row_focused)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(TEXT_GRAY)
         };
         f.render_widget(Paragraph::new(label).style(style), tab_rects[idx]);
     }
@@ -2369,7 +2383,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
         if is_focused && app.task_action_mode {
             task_lines.push(Line::styled(
                 first_line,
-                Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White),
+                Style::default().bg(TAB_ACTIVE_BG).fg(Color::White),
             ));
         } else {
             task_lines.push(Line::from(first_line));
@@ -2389,7 +2403,7 @@ fn build_board_content(app: &App, area_width: u16) -> BoardContent {
             if is_focused && app.task_action_mode {
                 task_lines.push(Line::styled(
                     continuation,
-                    Style::default().bg(Color::Rgb(70, 70, 140)).fg(Color::White),
+                    Style::default().bg(TAB_ACTIVE_BG).fg(Color::White),
                 ));
             } else {
                 task_lines.push(Line::from(continuation));
