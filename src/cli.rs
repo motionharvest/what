@@ -52,6 +52,7 @@ Add / update flags:
 
 List / ready flags:
   --json                       Machine-readable output
+  --no-body                    Omit task bodies from JSON list output
   --status STATUS              Filter by status
   --list NAME                  Filter by list
   --label LABEL                Filter by label
@@ -99,6 +100,7 @@ struct ParsedFlags {
     silent: bool,
     stdin: bool,
     with_comments: bool,
+    no_body: bool,
     body_file: Option<String>,
     append_body_file: Option<String>,
     list: Option<String>,
@@ -135,6 +137,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags> {
             "--silent" => flags.silent = true,
             "--stdin" => flags.stdin = true,
             "--with-comments" => flags.with_comments = true,
+            "--no-body" => flags.no_body = true,
             "--body-file" => {
                 flags.body_file = Some(next_flag_value(&mut iter, "--body-file", None)?);
             }
@@ -243,10 +246,37 @@ struct TaskListRow<'a> {
     list: &'a str,
     labels: &'a [String],
     depends_on: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<&'a str>,
+    created_at: &'a str,
+    updated_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    needs_attention: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    attention_reason: &'a str,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    attention_from: &'a [String],
+    #[serde(skip_serializing_if = "skip_zero_sort_order")]
+    sort_order: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
 }
 
-fn task_list_row(task: &TaskDocument) -> TaskListRow<'_> {
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn skip_zero_sort_order(order: &i64) -> bool {
+    *order == 0
+}
+
+fn slice_is_empty<T>(values: &&[T]) -> bool {
+    values.is_empty()
+}
+
+fn task_list_row(task: &TaskDocument, include_body: bool) -> TaskListRow<'_> {
     TaskListRow {
         id: &task.frontmatter.id,
         title: &task.frontmatter.title,
@@ -255,7 +285,29 @@ fn task_list_row(task: &TaskDocument) -> TaskListRow<'_> {
         labels: &task.frontmatter.labels,
         depends_on: &task.frontmatter.depends_on,
         parent: task.frontmatter.parent.as_deref(),
+        created_at: &task.frontmatter.created_at,
+        updated_at: &task.frontmatter.updated_at,
+        done_at: task.frontmatter.done_at.as_deref(),
+        needs_attention: task.frontmatter.needs_attention,
+        attention_reason: &task.frontmatter.attention_reason,
+        attention_from: &task.frontmatter.attention_from,
+        sort_order: task.frontmatter.sort_order,
+        body: include_body.then_some(task.body.as_str()),
     }
+}
+
+fn write_task_list_json(
+    out: &mut String,
+    tasks: &[&TaskDocument],
+    include_body: bool,
+) -> Result<()> {
+    let rows: Vec<TaskListRow<'_>> = tasks
+        .iter()
+        .map(|task| task_list_row(task, include_body))
+        .collect();
+    out.push_str(&serde_json::to_string_pretty(&rows)?);
+    out.push('\n');
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -423,9 +475,7 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
             };
             let filtered = tasks::filter_tasks(&all_tasks, &filters);
             if flags.json {
-                let rows: Vec<TaskListRow<'_>> = filtered.iter().map(|t| task_list_row(t)).collect();
-                out.push_str(&serde_json::to_string_pretty(&rows)?);
-                out.push('\n');
+                write_task_list_json(&mut out, &filtered, !flags.no_body)?;
             } else {
                 for status in tasks::Status::ordered() {
                     out.push_str(&format!("{}\n", status.as_header()));
@@ -517,9 +567,7 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
             };
             let ready = tasks::ready_tasks(&all_tasks, &filters);
             if flags.json {
-                let rows: Vec<TaskListRow<'_>> = ready.iter().map(|t| task_list_row(t)).collect();
-                out.push_str(&serde_json::to_string_pretty(&rows)?);
-                out.push('\n');
+                write_task_list_json(&mut out, &ready, !flags.no_body)?;
             } else if ready.is_empty() {
                 out.push_str("(no ready tasks)\n");
             } else {
@@ -677,9 +725,7 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
             let all_tasks = tasks::load_tasks(tasks_dir)?;
             let children = tasks::children_tasks(&all_tasks, parent_id);
             if flags.json {
-                let rows: Vec<TaskListRow<'_>> = children.iter().map(|t| task_list_row(t)).collect();
-                out.push_str(&serde_json::to_string_pretty(&rows)?);
-                out.push('\n');
+                write_task_list_json(&mut out, &children, !flags.no_body)?;
             } else if children.is_empty() {
                 out.push_str("(no children)\n");
             } else {
@@ -727,6 +773,7 @@ mod tests {
         assert!(help.contains("what comment"));
         assert!(help.contains("what children"));
         assert!(help.contains("--body-file"));
+        assert!(help.contains("--no-body"));
     }
 
     #[test]
@@ -986,6 +1033,69 @@ mod tests {
         let deps = run(&["deps".to_string(), id], &dir).expect("deps");
         assert!(deps.contains("depends_on_ids:"));
         assert!(deps.contains(&dep_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_json_includes_body_by_default() {
+        let dir = temp_tasks_dir();
+        let body_path = dir.join("slice.md");
+        std::fs::write(&body_path, "## What to build\n\nDo the thing\n").expect("write body");
+
+        run(
+            &[
+                "add".to_string(),
+                "Slice".to_string(),
+                "--body-file".to_string(),
+                body_path.to_string_lossy().to_string(),
+            ],
+            &dir,
+        )
+        .expect("add");
+
+        let listed = run(&["list".to_string(), "--json".to_string()], &dir).expect("list");
+        let parsed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let first = parsed.as_array().expect("array").first().expect("row");
+        assert_eq!(
+            first["body"].as_str(),
+            Some("## What to build\n\nDo the thing\n")
+        );
+        assert!(first.get("created_at").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_json_no_body_omits_body_field() {
+        let dir = temp_tasks_dir();
+        let body_path = dir.join("slice.md");
+        std::fs::write(&body_path, "## What to build\n\nDo the thing\n").expect("write body");
+
+        run(
+            &[
+                "add".to_string(),
+                "Slice".to_string(),
+                "--body-file".to_string(),
+                body_path.to_string_lossy().to_string(),
+            ],
+            &dir,
+        )
+        .expect("add");
+
+        let listed = run(
+            &[
+                "list".to_string(),
+                "--json".to_string(),
+                "--no-body".to_string(),
+            ],
+            &dir,
+        )
+        .expect("list");
+        let parsed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let first = parsed.as_array().expect("array").first().expect("row");
+        assert!(first.get("body").is_none());
+        assert!(first.get("created_at").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
