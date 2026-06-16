@@ -44,7 +44,8 @@ Add / update flags:
   --stdin                      Read body from stdin (alias for --body-file -)
   --list NAME                  Target list (default: Inbox)
   --status STATUS              Task status (default: backlog)
-  --deps id1,id2               Initial dependencies
+  --deps id1,id2               Initial dependencies (repeatable; comma or space separated)
+  --deps=id1,id2               Same as --deps id1,id2
   --label LABEL                Label to apply (repeatable)
   --parent ID                  Parent task id
   --silent                     Print only task id on create
@@ -126,40 +127,89 @@ fn split_positional_and_flags(args: Vec<String>) -> (Vec<String>, Vec<String>) {
 
 fn parse_flags(args: &[String]) -> Result<ParsedFlags> {
     let mut flags = ParsedFlags::default();
-    let mut iter = args.iter();
+    let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        let (name, inline_value) = parse_long_flag(arg)?;
+        match name {
             "--json" => flags.json = true,
             "--silent" => flags.silent = true,
             "--stdin" => flags.stdin = true,
             "--with-comments" => flags.with_comments = true,
             "--body-file" => {
-                flags.body_file = Some(next_flag_value(&mut iter, "--body-file")?);
+                flags.body_file = Some(next_flag_value(&mut iter, "--body-file", None)?);
             }
             "--append-body-file" => {
-                flags.append_body_file = Some(next_flag_value(&mut iter, "--append-body-file")?);
+                flags.append_body_file =
+                    Some(next_flag_value(&mut iter, "--append-body-file", None)?);
             }
-            "--list" => flags.list = Some(next_flag_value(&mut iter, "--list")?),
-            "--status" => flags.status = Some(next_flag_value(&mut iter, "--status")?),
+            "--list" => flags.list = Some(next_flag_value(&mut iter, "--list", inline_value)?),
+            "--status" => {
+                flags.status = Some(next_flag_value(&mut iter, "--status", inline_value)?);
+            }
             "--deps" => {
-                let value = next_flag_value(&mut iter, "--deps")?;
-                flags.deps = parse_csv_ids(&value);
+                flags.deps
+                    .extend(collect_dep_flag_values(&mut iter, inline_value)?);
             }
-            "--label" => flags.labels.push(next_flag_value(&mut iter, "--label")?),
-            "--parent" => flags.parent = Some(next_flag_value(&mut iter, "--parent")?),
+            "--label" => {
+                flags
+                    .labels
+                    .push(next_flag_value(&mut iter, "--label", inline_value)?);
+            }
+            "--parent" => {
+                flags.parent = Some(next_flag_value(&mut iter, "--parent", inline_value)?);
+            }
             other => bail!("Unknown flag `{other}`"),
         }
     }
     Ok(flags)
 }
 
-fn next_flag_value<'a, I>(iter: &mut I, flag: &str) -> Result<String>
+fn parse_long_flag(arg: &str) -> Result<(&str, Option<&str>)> {
+    let Some(name) = arg.strip_prefix("--") else {
+        bail!("Unknown flag `{arg}`");
+    };
+    if let Some((flag, value)) = name.split_once('=') {
+        if flag.is_empty() {
+            bail!("Invalid flag `{arg}`");
+        }
+        Ok((&arg[..flag.len() + 2], Some(value)))
+    } else {
+        Ok((arg, None))
+    }
+}
+
+fn next_flag_value<'a, I>(
+    iter: &mut I,
+    flag: &str,
+    inline_value: Option<&str>,
+) -> Result<String>
 where
     I: Iterator<Item = &'a String>,
 {
+    if let Some(value) = inline_value {
+        return Ok(value.to_string());
+    }
     iter.next()
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("Missing value for {flag}"))
+}
+
+fn collect_dep_flag_values<'a, I>(
+    iter: &mut std::iter::Peekable<I>,
+    inline_value: Option<&str>,
+) -> Result<Vec<String>>
+where
+    I: Iterator<Item = &'a String>,
+{
+    let first = next_flag_value(iter, "--deps", inline_value)?;
+    let mut ids = parse_csv_ids(&first);
+    while let Some(next) = iter.peek() {
+        if next.starts_with("--") {
+            break;
+        }
+        ids.extend(parse_csv_ids(iter.next().expect("peeked value")));
+    }
+    Ok(ids)
 }
 
 fn parse_csv_ids(input: &str) -> Vec<String> {
@@ -208,18 +258,18 @@ fn task_list_row(task: &TaskDocument) -> TaskListRow<'_> {
     }
 }
 
+#[derive(Serialize)]
+struct DepRow {
+    id: String,
+    title: String,
+    status: tasks::Status,
+}
+
 fn format_task_dependencies(
     task: &TaskDocument,
     all_tasks: &[TaskDocument],
     json: bool,
 ) -> Result<String> {
-    #[derive(Serialize)]
-    struct DepRow {
-        id: String,
-        title: String,
-        status: tasks::Status,
-    }
-
     #[derive(Serialize)]
     struct DepsJson {
         id: String,
@@ -231,21 +281,7 @@ fn format_task_dependencies(
         .frontmatter
         .depends_on
         .iter()
-        .map(|dep_id| {
-            all_tasks
-                .iter()
-                .find(|t| t.frontmatter.id == *dep_id)
-                .map(|t| DepRow {
-                    id: t.frontmatter.id.clone(),
-                    title: t.frontmatter.title.clone(),
-                    status: t.frontmatter.status,
-                })
-                .unwrap_or_else(|| DepRow {
-                    id: dep_id.clone(),
-                    title: "(missing)".to_string(),
-                    status: tasks::Status::Backlog,
-                })
-        })
+        .map(|dep_id| resolve_dep_row(dep_id, all_tasks))
         .collect();
 
     if json {
@@ -260,17 +296,22 @@ fn format_task_dependencies(
     }
 
     let mut out = format!(
-        "{} {} ({})\n",
+        "task: {} \"{}\" ({})\n",
         task.frontmatter.id,
         task.frontmatter.title,
         task.frontmatter.status.as_header()
     );
     if dep_rows.is_empty() {
-        out.push_str("(no dependencies)\n");
+        out.push_str("depends_on: (none)\n");
     } else {
+        out.push_str(&format!(
+            "depends_on_ids: {}\n",
+            task.frontmatter.depends_on.join(", ")
+        ));
+        out.push_str("depends_on:\n");
         for dep in dep_rows {
             out.push_str(&format!(
-                "  {} {} ({})\n",
+                "  - {} \"{}\" ({})\n",
                 dep.id,
                 dep.title,
                 dep.status.as_header()
@@ -278,6 +319,42 @@ fn format_task_dependencies(
         }
     }
     Ok(out)
+}
+
+fn resolve_dep_row(dep_id: &str, all_tasks: &[TaskDocument]) -> DepRow {
+    all_tasks
+        .iter()
+        .find(|t| t.frontmatter.id == dep_id)
+        .map(|t| DepRow {
+            id: t.frontmatter.id.clone(),
+            title: t.frontmatter.title.clone(),
+            status: t.frontmatter.status,
+        })
+        .unwrap_or_else(|| DepRow {
+            id: dep_id.to_string(),
+            title: "(missing)".to_string(),
+            status: tasks::Status::Backlog,
+        })
+}
+
+fn append_resolved_dependencies(
+    out: &mut String,
+    task: &TaskDocument,
+    all_tasks: &[TaskDocument],
+) {
+    if task.frontmatter.depends_on.is_empty() {
+        return;
+    }
+    out.push_str("\n## Dependencies\n\n");
+    for dep_id in &task.frontmatter.depends_on {
+        let dep = resolve_dep_row(dep_id, all_tasks);
+        out.push_str(&format!(
+            "- {} \"{}\" ({})\n",
+            dep.id,
+            dep.title,
+            dep.status.as_header()
+        ));
+    }
 }
 
 fn append_comments_section(out: &mut String, tasks_dir: &Path, id: &str) -> Result<()> {
@@ -375,6 +452,8 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
             match tasks::find_task(tasks_dir, id)? {
                 Some(task) => {
                     out.push_str(&tasks::serialize_task_markdown(&task)?);
+                    let all_tasks = tasks::load_tasks(tasks_dir)?;
+                    append_resolved_dependencies(&mut out, &task, &all_tasks);
                     if flags.with_comments {
                         append_comments_section(&mut out, tasks_dir, id)?;
                     }
@@ -665,6 +744,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_flags_reads_deps_as_csv() {
+        let args = vec![
+            "--deps".to_string(),
+            "42fabb,844b30".to_string(),
+        ];
+        let flags = parse_flags(&args).expect("parse");
+        assert_eq!(flags.deps, vec!["42fabb".to_string(), "844b30".to_string()]);
+    }
+
+    #[test]
+    fn parse_flags_reads_deps_with_equals_form() {
+        let args = vec!["--deps=42fabb,844b30".to_string()];
+        let flags = parse_flags(&args).expect("parse");
+        assert_eq!(flags.deps, vec!["42fabb".to_string(), "844b30".to_string()]);
+    }
+
+    #[test]
+    fn parse_flags_reads_space_separated_deps() {
+        let args = vec![
+            "--deps".to_string(),
+            "42fabb".to_string(),
+            "844b30".to_string(),
+        ];
+        let flags = parse_flags(&args).expect("parse");
+        assert_eq!(flags.deps, vec!["42fabb".to_string(), "844b30".to_string()]);
+    }
+
+    #[test]
+    fn parse_flags_reads_deps_split_after_comma_space() {
+        let args = vec![
+            "--deps".to_string(),
+            "42fabb,".to_string(),
+            "844b30".to_string(),
+        ];
+        let flags = parse_flags(&args).expect("parse");
+        assert_eq!(flags.deps, vec!["42fabb".to_string(), "844b30".to_string()]);
+    }
+
+    #[test]
+    fn show_includes_resolved_dependencies() {
+        let dir = temp_tasks_dir();
+
+        let dep_out = run(
+            &["add".to_string(), "Prerequisite".to_string(), "--silent".to_string()],
+            &dir,
+        )
+        .expect("add dep");
+        let dep_id = dep_out.trim().to_string();
+
+        let task_out = run(
+            &[
+                "add".to_string(),
+                "Blocked".to_string(),
+                "--silent".to_string(),
+            ],
+            &dir,
+        )
+        .expect("add task");
+        let id = task_out.trim().to_string();
+
+        run(
+            &[
+                "deps".to_string(),
+                "add".to_string(),
+                id.clone(),
+                dep_id.clone(),
+            ],
+            &dir,
+        )
+        .expect("deps add");
+
+        let shown = run(&["show".to_string(), id.clone()], &dir).expect("show");
+        assert!(shown.contains("depends_on:"));
+        assert!(shown.contains("## Dependencies"));
+        assert!(shown.contains(&format!("{dep_id} \"Prerequisite\"")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn temp_tasks_dir() -> std::path::PathBuf {
         let mut dir = std::env::temp_dir();
         dir.push(format!(
@@ -755,6 +914,78 @@ mod tests {
         )
         .expect("children");
         assert!(children.contains(&slice_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_add_dedupes_by_list_and_title() {
+        let dir = temp_tasks_dir();
+
+        let first = run(
+            &[
+                "add".to_string(),
+                "Set up Next.js project structure".to_string(),
+                "--silent".to_string(),
+            ],
+            &dir,
+        )
+        .expect("first add");
+        let first_id = first.trim().to_string();
+
+        let second = run(
+            &[
+                "add".to_string(),
+                "Set up Next.js project structure".to_string(),
+                "--silent".to_string(),
+            ],
+            &dir,
+        )
+        .expect("second add");
+
+        assert_eq!(second.trim(), first_id);
+        assert_eq!(tasks::load_tasks(&dir).expect("load").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_add_accepts_multiple_deps_formats() {
+        let dir = temp_tasks_dir();
+
+        let dep = run(
+            &["add".to_string(), "Prerequisite".to_string(), "--silent".to_string()],
+            &dir,
+        )
+        .expect("dep");
+        let dep_id = dep.trim().to_string();
+
+        let out = run(
+            &[
+                "add".to_string(),
+                "Blocked slice".to_string(),
+                "--deps".to_string(),
+                format!("{dep_id},deadbeef"),
+            ],
+            &dir,
+        );
+        assert!(out.is_err(), "invalid dep id should fail at create time");
+
+        let out = run(
+            &[
+                "add".to_string(),
+                "Blocked slice".to_string(),
+                "--deps".to_string(),
+                dep_id.clone(),
+            ],
+            &dir,
+        )
+        .expect("add with dep");
+        let id = out.split_whitespace().next().expect("id").to_string();
+
+        let deps = run(&["deps".to_string(), id], &dir).expect("deps");
+        assert!(deps.contains("depends_on_ids:"));
+        assert!(deps.contains(&dep_id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

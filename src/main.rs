@@ -2673,7 +2673,8 @@ mod cli_tests {
         .expect("deps add");
 
         let listed = cli::run(&["deps".to_string(), id.clone()], &dir).expect("deps list");
-        assert!(listed.contains(&format!("{dep_id} Prerequisite")));
+        assert!(listed.contains(&format!("{dep_id} \"Prerequisite\"")));
+        assert!(listed.contains("depends_on_ids:"));
         assert!(listed.contains(&id));
 
         let listed_json = cli::run(
@@ -2686,7 +2687,7 @@ mod cli_tests {
         assert_eq!(parsed["depends_on"][0]["id"], dep_id);
 
         let empty = cli::run(&["deps".to_string(), dep_id.clone()], &dir).expect("deps empty");
-        assert!(empty.contains("(no dependencies)"));
+        assert!(empty.contains("depends_on: (none)"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

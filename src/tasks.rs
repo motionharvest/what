@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -451,37 +452,132 @@ pub fn create_task_full_registry(
             .ok_or_else(|| anyhow!("Parent task `{parent}` not found"))?;
     }
 
+    if let Some(mut existing) = find_task_by_list_title(tasks_dir, &list, title)? {
+        merge_retry_fields(tasks_dir, &list, &mut existing, &options)?;
+        save_task(tasks_dir, &existing)?;
+        return Ok(existing);
+    }
+
     let mut labels = options.labels;
     labels.sort();
     labels.dedup();
 
     let body = body_with_parent_section(options.body, options.parent.as_deref());
 
-    let id = generate_unique_id(tasks_dir)?;
     let now = timestamp_string();
-    let task = TaskDocument {
-        frontmatter: TaskFrontmatter {
-            id: id.clone(),
-            title: title.to_string(),
-            status: options.status,
-            list,
-            depends_on: options.depends_on,
-            parent: options.parent,
-            labels,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            done_at: (options.status == Status::Done).then_some(now),
-            needs_attention: false,
-            attention_reason: String::new(),
-            attention_from: Vec::new(),
-            sort_order: 0,
-        },
-        body,
-    };
+    let mut rng = rand::thread_rng();
+    for _ in 0..100 {
+        let id = format!("{:06x}", rng.gen_range(0..=0xFFFFFFu32));
+        let task = TaskDocument {
+            frontmatter: TaskFrontmatter {
+                id: id.clone(),
+                title: title.to_string(),
+                status: options.status,
+                list: list.clone(),
+                depends_on: options.depends_on.clone(),
+                parent: options.parent.clone(),
+                labels: labels.clone(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                done_at: (options.status == Status::Done).then_some(now.clone()),
+                needs_attention: false,
+                attention_reason: String::new(),
+                attention_from: Vec::new(),
+                sort_order: 0,
+            },
+            body: body.clone(),
+        };
 
-    save_task(tasks_dir, &task)?;
-    Ok(task)
+        match save_task_exclusive(tasks_dir, &task) {
+            Ok(()) => return Ok(task),
+            Err(err) if err.downcast_ref::<TaskIdCollision>().is_some() => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    bail!("Failed to generate unique task id after multiple attempts")
 }
+
+pub fn find_task_by_list_title(
+    tasks_dir: &Path,
+    list: &str,
+    title: &str,
+) -> Result<Option<TaskDocument>> {
+    let title = title.trim();
+    let mut matches: Vec<TaskDocument> = load_tasks(tasks_dir)?
+        .into_iter()
+        .filter(|task| task.frontmatter.list == list && task.frontmatter.title.trim() == title)
+        .collect();
+    matches.sort_by(|a, b| a.frontmatter.id.cmp(&b.frontmatter.id));
+    Ok(matches.into_iter().next())
+}
+
+fn merge_retry_fields(
+    tasks_dir: &Path,
+    list: &str,
+    task: &mut TaskDocument,
+    options: &CreateTaskOptions<'_>,
+) -> Result<()> {
+    let mut changed = false;
+
+    for dep in &options.depends_on {
+        if task.frontmatter.depends_on.iter().any(|existing| existing == dep) {
+            continue;
+        }
+        validate_task_id(dep)?;
+        let dep_task = find_task(tasks_dir, dep)?.ok_or_else(|| anyhow!("Dependency `{dep}` not found"))?;
+        if dep_task.frontmatter.list != list {
+            bail!("Dependencies must be within the same list");
+        }
+        task.frontmatter.depends_on.push(dep.clone());
+        changed = true;
+    }
+
+    for label in &options.labels {
+        if task.frontmatter.labels.iter().any(|existing| existing == label) {
+            continue;
+        }
+        task.frontmatter.labels.push(label.clone());
+        changed = true;
+    }
+    task.frontmatter.labels.sort();
+    task.frontmatter.labels.dedup();
+
+    if task.frontmatter.parent.is_none() {
+        if let Some(parent) = &options.parent {
+            validate_task_id(parent)?;
+            find_task(tasks_dir, parent)?
+                .ok_or_else(|| anyhow!("Parent task `{parent}` not found"))?;
+            task.frontmatter.parent = Some(parent.clone());
+            changed = true;
+        }
+    }
+
+    if task.body.trim().is_empty() {
+        let body = body_with_parent_section(options.body, options.parent.as_deref());
+        if !body.trim().is_empty() {
+            task.body = body;
+            changed = true;
+        }
+    }
+
+    if changed {
+        task.frontmatter.updated_at = timestamp_string();
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TaskIdCollision;
+
+impl std::fmt::Display for TaskIdCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("task id collision")
+    }
+}
+
+impl std::error::Error for TaskIdCollision {}
 
 fn body_with_parent_section(body: &str, parent: Option<&str>) -> String {
     let Some(parent) = parent else {
@@ -733,6 +829,27 @@ pub fn save_task(tasks_dir: &Path, task: &TaskDocument) -> Result<()> {
     Ok(())
 }
 
+fn save_task_exclusive(tasks_dir: &Path, task: &TaskDocument) -> Result<()> {
+    task.validate()?;
+    fs::create_dir_all(tasks_dir)?;
+    let path = task_path(tasks_dir, &task.frontmatter.id);
+    let serialized = serialize_task_markdown(task)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            file.write_all(serialized.as_bytes())?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(TaskIdCollision.into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn add_dependency(tasks_dir: &Path, id: &str, dep_id: &str) -> Result<()> {
     let id = resolve_task_id(id)?;
     let dep_id = resolve_task_id(dep_id)?;
@@ -977,17 +1094,6 @@ fn would_create_cycle(tasks_dir: &Path, task_id: &str, dep_id: &str) -> Result<b
     }
 
     Ok(false)
-}
-
-fn generate_unique_id(tasks_dir: &Path) -> Result<String> {
-    let mut rng = rand::thread_rng();
-    for _ in 0..100 {
-        let id = format!("{:06x}", rng.gen_range(0..=0xFFFFFFu32));
-        if !task_path(tasks_dir, &id).exists() {
-            return Ok(id);
-        }
-    }
-    bail!("Failed to generate unique task id after multiple attempts")
 }
 
 fn timestamp_string() -> String {
@@ -1379,6 +1485,123 @@ attention_from: []
         let err = add_dependency(&tasks_dir, &b.frontmatter.id, &a.frontmatter.id)
             .expect_err("cross-list dep");
         assert!(err.to_string().contains("same list"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_task_full_returns_existing_when_list_title_match() {
+        let dir = temp_tasks_dir();
+        let first = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Set up Next.js project structure",
+                status: Status::Ready,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("first");
+
+        let second = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Set up Next.js project structure",
+                status: Status::Ready,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("second");
+
+        assert_eq!(second.frontmatter.id, first.frontmatter.id);
+        assert_eq!(load_tasks(&dir).expect("load").len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_task_full_merges_retry_fields_into_existing_task() {
+        let dir = temp_tasks_dir();
+        let dep = create_task(&dir, "Dep").expect("dep");
+        let first = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Build task list UI",
+                status: Status::Backlog,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: vec!["ready-for-agent".to_string()],
+                parent: None,
+            },
+        )
+        .expect("first");
+
+        let second = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Build task list UI",
+                status: Status::Backlog,
+                list: DEFAULT_LIST_NAME,
+                depends_on: vec![dep.frontmatter.id.clone()],
+                body: "## What to build\n\nRender the list\n",
+                labels: vec!["needs-human".to_string()],
+                parent: None,
+            },
+        )
+        .expect("second");
+
+        assert_eq!(second.frontmatter.id, first.frontmatter.id);
+        assert_eq!(second.frontmatter.depends_on, vec![dep.frontmatter.id]);
+        assert!(second.frontmatter.labels.contains(&"ready-for-agent".to_string()));
+        assert!(second.frontmatter.labels.contains(&"needs-human".to_string()));
+        assert!(second.body.contains("Render the list"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_task_full_allows_same_title_in_different_lists() {
+        let dir = temp_tasks_dir();
+        write_registry(&dir, "default Inbox\nwork Work\n");
+
+        let inbox = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Review budget",
+                status: Status::Backlog,
+                list: DEFAULT_LIST_NAME,
+                depends_on: Vec::new(),
+                body: "",
+                labels: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("inbox");
+
+        let work = create_task_full(
+            &dir,
+            CreateTaskOptions {
+                title: "Review budget",
+                status: Status::Backlog,
+                list: "Work",
+                depends_on: Vec::new(),
+                body: "",
+                labels: Vec::new(),
+                parent: None,
+            },
+        )
+        .expect("work");
+
+        assert_ne!(inbox.frontmatter.id, work.frontmatter.id);
+        assert_eq!(load_tasks(&dir).expect("load").len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
