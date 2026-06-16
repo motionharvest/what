@@ -235,6 +235,212 @@ pub fn validate_list_name(registry: &[ListEntry], name: &str) -> bool {
     registry.iter().any(|entry| entry.display_name == name)
 }
 
+pub fn find_list_entry<'a>(registry: &'a [ListEntry], key: &str) -> Option<&'a ListEntry> {
+    registry
+        .iter()
+        .find(|entry| entry.slug == key || entry.display_name == key)
+}
+
+pub fn slugify_list_name(display_name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_hyphen = false;
+    for ch in display_name.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_hyphen = false;
+        } else if !last_hyphen && !slug.is_empty() {
+            slug.push('-');
+            last_hyphen = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+fn validate_list_slug(slug: &str) -> Result<()> {
+    if slug.is_empty() {
+        bail!("List slug cannot be empty");
+    }
+    if !slug
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        bail!(
+            "Invalid list slug `{slug}`: use lowercase letters, numbers, hyphens, or underscores"
+        );
+    }
+    Ok(())
+}
+
+pub fn save_list_registry(path: &Path, entries: &[ListEntry]) -> Result<()> {
+    if entries.is_empty() {
+        bail!("List registry must contain at least one list");
+    }
+    let mut content = String::new();
+    for entry in entries {
+        validate_list_slug(&entry.slug)?;
+        if entry.display_name.trim().is_empty() {
+            bail!("List display name cannot be empty");
+        }
+        content.push_str(&format!("{} {}\n", entry.slug, entry.display_name));
+    }
+    fs::write(path, content).with_context(|| format!("Failed writing list registry {}", path.display()))?;
+    Ok(())
+}
+
+pub fn count_tasks_in_list(tasks: &[TaskDocument], display_name: &str) -> usize {
+    tasks
+        .iter()
+        .filter(|task| task.frontmatter.list == display_name)
+        .count()
+}
+
+pub fn add_list(
+    tasks_dir: &Path,
+    slug: Option<&str>,
+    display_name: &str,
+) -> Result<ListEntry> {
+    let display_name = display_name.trim();
+    if display_name.is_empty() {
+        bail!("List display name cannot be empty");
+    }
+
+    let registry_path = list_registry_path(tasks_dir);
+    let mut registry = load_list_registry(&registry_path)?;
+    if registry.iter().any(|entry| entry.display_name == display_name) {
+        bail!("List `{display_name}` already exists");
+    }
+
+    let slug = match slug {
+        Some(slug) => {
+            let slug = slug.trim();
+            validate_list_slug(slug)?;
+            if registry.iter().any(|entry| entry.slug == slug) {
+                bail!("List slug `{slug}` already exists");
+            }
+            slug.to_string()
+        }
+        None => {
+            let base = slugify_list_name(display_name);
+            if base.is_empty() {
+                bail!("Could not derive a slug from list name `{display_name}`");
+            }
+            validate_list_slug(&base)?;
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while registry.iter().any(|entry| entry.slug == candidate) {
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            candidate
+        }
+    };
+
+    let entry = ListEntry {
+        slug,
+        display_name: display_name.to_string(),
+    };
+    registry.push(entry.clone());
+    save_list_registry(&registry_path, &registry)?;
+    Ok(entry)
+}
+
+pub fn rename_list(tasks_dir: &Path, key: &str, new_display_name: &str) -> Result<ListEntry> {
+    let new_display_name = new_display_name.trim();
+    if new_display_name.is_empty() {
+        bail!("List display name cannot be empty");
+    }
+
+    let registry_path = list_registry_path(tasks_dir);
+    let mut registry = load_list_registry(&registry_path)?;
+    let old_name = find_list_entry(&registry, key)
+        .ok_or_else(|| anyhow!("List `{key}` not found"))?
+        .display_name
+        .clone();
+
+    if old_name == new_display_name {
+        return Ok(find_list_entry(&registry, key).expect("entry exists").clone());
+    }
+    if registry
+        .iter()
+        .any(|entry| entry.display_name == new_display_name)
+    {
+        bail!("List `{new_display_name}` already exists");
+    }
+
+    let mut updated_entry = None;
+    for entry in &mut registry {
+        if entry.slug == key || entry.display_name == key {
+            entry.display_name = new_display_name.to_string();
+            updated_entry = Some(entry.clone());
+            break;
+        }
+    }
+
+    for mut task in load_tasks(tasks_dir)? {
+        if task.frontmatter.list == old_name {
+            task.frontmatter.list = new_display_name.to_string();
+            task.frontmatter.updated_at = timestamp_string();
+            save_task(tasks_dir, &task)?;
+        }
+    }
+
+    save_list_registry(&registry_path, &registry)?;
+
+    Ok(updated_entry.expect("entry updated"))
+}
+
+pub fn remove_list(
+    tasks_dir: &Path,
+    key: &str,
+    reassign_to: Option<&str>,
+) -> Result<ListEntry> {
+    let registry_path = list_registry_path(tasks_dir);
+    let mut registry = load_list_registry(&registry_path)?;
+    let entry = find_list_entry(&registry, key)
+        .ok_or_else(|| anyhow!("List `{key}` not found"))?
+        .clone();
+
+    if entry.slug == "default" {
+        bail!("Cannot remove the default Inbox list");
+    }
+    if registry.len() == 1 {
+        bail!("Cannot remove the last list");
+    }
+
+    let tasks = load_tasks(tasks_dir)?;
+    let task_count = count_tasks_in_list(&tasks, &entry.display_name);
+    let target_name = match reassign_to {
+        Some(name) => {
+            let resolved = resolve_list_name(&registry, name);
+            if resolved == entry.display_name {
+                bail!("Reassign target must be a different list");
+            }
+            resolved
+        }
+        None if task_count > 0 => {
+            bail!(
+                "List `{}` has {task_count} task(s). Reassign them with `--reassign Inbox` or move tasks first",
+                entry.display_name
+            );
+        }
+        None => DEFAULT_LIST_NAME.to_string(),
+    };
+
+    if task_count > 0 {
+        for mut task in tasks {
+            if task.frontmatter.list == entry.display_name {
+                task.frontmatter.list = target_name.clone();
+                task.frontmatter.updated_at = timestamp_string();
+                save_task(tasks_dir, &task)?;
+            }
+        }
+    }
+
+    registry.retain(|item| item.slug != entry.slug);
+    save_list_registry(&registry_path, &registry)?;
+    Ok(entry)
+}
+
 pub fn resolve_list_name(registry: &[ListEntry], name: &str) -> String {
     if name.trim().is_empty() || !validate_list_name(registry, name) {
         DEFAULT_LIST_NAME.to_string()
@@ -1603,6 +1809,57 @@ attention_from: []
         assert_ne!(inbox.frontmatter.id, work.frontmatter.id);
         assert_eq!(load_tasks(&dir).expect("load").len(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_list_updates_task_list_names() {
+        let dir = temp_tasks_dir();
+        add_list(&dir, Some("epic-auth"), "Epic: Authentication").expect("add list");
+        let task = create_task_with_fields(
+            &dir,
+            "Login slice",
+            Status::Backlog,
+            "Epic: Authentication",
+            Vec::new(),
+            "",
+        )
+        .expect("task");
+        assert_eq!(task.frontmatter.list, "Epic: Authentication");
+
+        rename_list(&dir, "epic-auth", "Epic: Auth overhaul").expect("rename");
+        let updated = find_task(&dir, &task.frontmatter.id)
+            .expect("find")
+            .expect("exists");
+        assert_eq!(updated.frontmatter.list, "Epic: Auth overhaul");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_list_auto_slugifies_display_name() {
+        let dir = temp_tasks_dir();
+        let entry = add_list(&dir, None, "Epic: Authentication").expect("add");
+        assert_eq!(entry.slug, "epic-authentication");
+        assert_eq!(entry.display_name, "Epic: Authentication");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_list_requires_reassign_when_tasks_exist() {
+        let dir = temp_tasks_dir();
+        add_list(&dir, Some("work"), "Work").expect("add list");
+        let task = create_task_with_fields(&dir, "Task", Status::Backlog, "Work", Vec::new(), "")
+            .expect("task");
+
+        let err = remove_list(&dir, "work", None).expect_err("needs reassign");
+        assert!(err.to_string().contains("Reassign"));
+
+        remove_list(&dir, "work", Some("Inbox")).expect("reassign and remove");
+        let updated = find_task(&dir, &task.frontmatter.id)
+            .expect("find")
+            .expect("exists");
+        assert_eq!(updated.frontmatter.list, DEFAULT_LIST_NAME);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -21,6 +21,10 @@ Usage:
 Commands:
   what add <title...> [flags]  Create a task
   what list [flags]            List tasks grouped by status, or as JSON
+  what lists [flags]           List boards/epics in the list registry
+  what lists add [slug] <name...>  Create a list (slug optional)
+  what lists rename <list> <new name...>  Rename a list display name
+  what lists rm <list> [--reassign LIST]  Remove a list
   what show <id> [flags]       Print full task markdown
   what move <id> <status>      Change task status
   what update <id> [flags]     Update task fields without an editor
@@ -66,6 +70,9 @@ Statuses:
 Examples:
   what add "Slice title" --body-file slice.md --status ready --label ready-for-agent
   what list --json --status ready --label ready-for-agent
+  what lists --json
+  what lists add epic-auth "Epic: Authentication"
+  what lists rename epic-auth "Epic: Auth overhaul"
   what show abc123 --with-comments
   what deps abc123
   what ready --json --label ready-for-agent
@@ -78,6 +85,7 @@ Tasks live as markdown files in .what/
 pub const CLI_COMMANDS: &[&str] = &[
     "add",
     "list",
+    "lists",
     "show",
     "move",
     "update",
@@ -108,6 +116,7 @@ struct ParsedFlags {
     deps: Vec<String>,
     labels: Vec<String>,
     parent: Option<String>,
+    reassign: Option<String>,
 }
 
 fn split_positional_and_flags(args: Vec<String>) -> (Vec<String>, Vec<String>) {
@@ -160,6 +169,9 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags> {
             }
             "--parent" => {
                 flags.parent = Some(next_flag_value(&mut iter, "--parent", inline_value)?);
+            }
+            "--reassign" => {
+                flags.reassign = Some(next_flag_value(&mut iter, "--reassign", inline_value)?);
             }
             other => bail!("Unknown flag `{other}`"),
         }
@@ -409,6 +421,45 @@ fn append_resolved_dependencies(
     }
 }
 
+#[derive(Serialize)]
+struct ListRegistryRow {
+    slug: String,
+    display_name: String,
+    task_count: usize,
+}
+
+fn write_list_registry_json(
+    out: &mut String,
+    registry: &[tasks::ListEntry],
+    all_tasks: &[tasks::TaskDocument],
+) -> Result<()> {
+    let rows: Vec<ListRegistryRow> = registry
+        .iter()
+        .map(|entry| ListRegistryRow {
+            slug: entry.slug.clone(),
+            display_name: entry.display_name.clone(),
+            task_count: tasks::count_tasks_in_list(all_tasks, &entry.display_name),
+        })
+        .collect();
+    out.push_str(&serde_json::to_string_pretty(&rows)?);
+    out.push('\n');
+    Ok(())
+}
+
+fn write_list_registry_text(
+    out: &mut String,
+    registry: &[tasks::ListEntry],
+    all_tasks: &[tasks::TaskDocument],
+) {
+    for entry in registry {
+        let count = tasks::count_tasks_in_list(all_tasks, &entry.display_name);
+        out.push_str(&format!(
+            "{} {} ({} tasks)\n",
+            entry.slug, entry.display_name, count
+        ));
+    }
+}
+
 fn append_comments_section(out: &mut String, tasks_dir: &Path, id: &str) -> Result<()> {
     let comments = tasks::list_comments(tasks_dir, id)?;
     if comments.is_empty() {
@@ -489,6 +540,85 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
                         ));
                     }
                     out.push('\n');
+                }
+            }
+        }
+        Some("lists") => {
+            let rest: Vec<String> = args.cloned().collect();
+            if rest.is_empty() || rest[0].starts_with("--") {
+                let flags = parse_flags(&rest)?;
+                let registry =
+                    tasks::load_list_registry(&tasks::list_registry_path(tasks_dir))?;
+                let all_tasks = tasks::load_tasks(tasks_dir)?;
+                if flags.json {
+                    write_list_registry_json(&mut out, &registry, &all_tasks)?;
+                } else {
+                    write_list_registry_text(&mut out, &registry, &all_tasks);
+                }
+            } else {
+                match rest[0].as_str() {
+                    "add" => {
+                        let (positional, flag_args) =
+                            split_positional_and_flags(rest[1..].to_vec());
+                        let _flags = parse_flags(&flag_args)?;
+                        let name = positional.join(" ").trim().to_string();
+                        if name.is_empty() {
+                            bail!("Usage: what lists add [slug] <display name...>");
+                        }
+                        let entry = if positional.len() >= 2 {
+                            let slug = positional[0].trim();
+                            let display_name = positional[1..].join(" ");
+                            tasks::add_list(tasks_dir, Some(slug), &display_name)?
+                        } else {
+                            tasks::add_list(tasks_dir, None, &name)?
+                        };
+                        out.push_str(&format!(
+                            "Added list {} \"{}\"\n",
+                            entry.slug, entry.display_name
+                        ));
+                    }
+                    "rename" => {
+                        let (positional, flag_args) =
+                            split_positional_and_flags(rest[1..].to_vec());
+                        let _flags = parse_flags(&flag_args)?;
+                        let Some(key) = positional.first() else {
+                            bail!("Usage: what lists rename <list> <new display name...>");
+                        };
+                        let new_name = positional[1..].join(" ").trim().to_string();
+                        if new_name.is_empty() {
+                            bail!("Usage: what lists rename <list> <new display name...>");
+                        }
+                        let entry = tasks::rename_list(tasks_dir, key, &new_name)?;
+                        out.push_str(&format!(
+                            "Renamed list {} to \"{}\"\n",
+                            entry.slug, entry.display_name
+                        ));
+                    }
+                    "rm" => {
+                        let (positional, flag_args) =
+                            split_positional_and_flags(rest[1..].to_vec());
+                        let flags = parse_flags(&flag_args)?;
+                        let Some(key) = positional.first() else {
+                            bail!("Usage: what lists rm <list> [--reassign LIST]");
+                        };
+                        let entry = tasks::remove_list(
+                            tasks_dir,
+                            key,
+                            flags.reassign.as_deref(),
+                        )?;
+                        if let Some(target) = flags.reassign {
+                            out.push_str(&format!(
+                                "Removed list {} \"{}\" and reassigned tasks to {target}\n",
+                                entry.slug, entry.display_name
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "Removed list {} \"{}\"\n",
+                                entry.slug, entry.display_name
+                            ));
+                        }
+                    }
+                    other => bail!("Unknown lists subcommand `{other}`"),
                 }
             }
         }
@@ -773,6 +903,8 @@ mod tests {
         assert!(help.contains("what comment"));
         assert!(help.contains("what children"));
         assert!(help.contains("--body-file"));
+        assert!(help.contains("what list"));
+        assert!(help.contains("what lists"));
         assert!(help.contains("--no-body"));
     }
 
@@ -1096,6 +1228,86 @@ mod tests {
         let first = parsed.as_array().expect("array").first().expect("row");
         assert!(first.get("body").is_none());
         assert!(first.get("created_at").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_lists_add_rename_rm_and_reassign() {
+        let dir = temp_tasks_dir();
+
+        run(
+            &[
+                "lists".to_string(),
+                "add".to_string(),
+                "epic-auth".to_string(),
+                "Epic: Authentication".to_string(),
+            ],
+            &dir,
+        )
+        .expect("lists add");
+
+        run(
+            &[
+                "add".to_string(),
+                "Login slice".to_string(),
+                "--list".to_string(),
+                "Epic: Authentication".to_string(),
+            ],
+            &dir,
+        )
+        .expect("add task");
+
+        let listed = run(&["lists".to_string(), "--json".to_string()], &dir).expect("lists");
+        let parsed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        let epic = parsed
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|row| row["slug"] == "epic-auth")
+            .expect("epic row");
+        assert_eq!(epic["display_name"], "Epic: Authentication");
+        assert_eq!(epic["task_count"], 1);
+
+        run(
+            &[
+                "lists".to_string(),
+                "rename".to_string(),
+                "epic-auth".to_string(),
+                "Epic: Auth overhaul".to_string(),
+            ],
+            &dir,
+        )
+        .expect("lists rename");
+
+        let task = tasks::load_tasks(&dir).expect("load");
+        assert!(
+            task.iter()
+                .any(|t| t.frontmatter.list == "Epic: Auth overhaul")
+        );
+
+        run(
+            &[
+                "lists".to_string(),
+                "rm".to_string(),
+                "epic-auth".to_string(),
+                "--reassign".to_string(),
+                "Inbox".to_string(),
+            ],
+            &dir,
+        )
+        .expect("lists rm");
+
+        let task = tasks::load_tasks(&dir).expect("reload");
+        assert!(task.iter().all(|t| t.frontmatter.list == "Inbox"));
+
+        let listed = run(&["lists".to_string(), "--json".to_string()], &dir).expect("lists");
+        let parsed: serde_json::Value = serde_json::from_str(&listed).expect("json");
+        assert!(parsed
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|row| row["slug"] != "epic-auth"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
