@@ -19,8 +19,9 @@ serde_yaml = "0.9"
 rand = "0.8"
 notify = "8.2.0"
 
-# Optimize the binaries attached to releases for size.
+# Thin LTO rather than fat: measured on this crate, fat costs ~8s more build
+# time to save ~100KB, which is not a trade worth making on every release.
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true

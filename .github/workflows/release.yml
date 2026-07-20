@@ -30,6 +30,7 @@ jobs:
       - id: tag
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
+      # Manifest parse only, no compilation, so this gate costs seconds.
       - name: Compare tag to package version
         run: |
           crate_version="$(cargo metadata --format-version 1 --no-deps \
@@ -44,8 +45,17 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
 
-      - name: Test
-        run: cargo test --locked
+  # Runs alongside the builds rather than gating them; `release` waits on both,
+  # so a failure still blocks publication without serializing the wall clock.
+  test:
+    name: Test
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - run: cargo test --locked
 
   build:
     name: ${{ matrix.target }}
@@ -130,7 +140,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [verify, build]
+    needs: [verify, test, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
