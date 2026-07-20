@@ -2,6 +2,12 @@
 name = "what"
 version = "0.1.0"
 edition = "2021"
+description = "Terminal kanban board and CLI for markdown tasks stored in .what/"
+license = "MIT"
+repository = "https://github.com/motionharvest/what"
+readme = "README.md"
+keywords = ["kanban", "tui", "tasks", "cli", "todo"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"

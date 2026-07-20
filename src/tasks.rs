@@ -473,6 +473,10 @@ pub fn normalize_task_lists(
     warnings
 }
 
+/// Gap left between adjacent tasks in a column, so a single task can be
+/// renumbered without rewriting its peers.
+const SORT_ORDER_STEP: i64 = 1000;
+
 fn is_default_sort_order(order: &i64) -> bool {
     *order == 0
 }
@@ -483,6 +487,25 @@ fn task_column_cmp(a: &TaskDocument, b: &TaskDocument) -> Ordering {
         .cmp(&b.frontmatter.sort_order)
         .then_with(|| a.frontmatter.created_at.cmp(&b.frontmatter.created_at))
         .then_with(|| a.frontmatter.id.cmp(&b.frontmatter.id))
+}
+
+/// Sort order that places a new task at the end of its column.
+///
+/// `created_at` is second-granularity, so tasks created in the same second would
+/// otherwise tie and fall through to the random-hex id tie-break in
+/// [`task_column_cmp`], giving arbitrary order. Spacing by `SORT_ORDER_STEP`
+/// matches the ranks assigned by [`reorder_task_in_column`].
+fn next_sort_order_in_column(tasks_dir: &Path, list: &str, status: Status) -> Result<i64> {
+    let tasks = load_tasks(tasks_dir)?;
+    let max = tasks
+        .iter()
+        .filter(|task| task.frontmatter.list == list && task.frontmatter.status == status)
+        .map(|task| task.frontmatter.sort_order)
+        .max();
+    Ok(match max {
+        Some(order) => order.saturating_add(SORT_ORDER_STEP),
+        None => 0,
+    })
 }
 
 pub fn tasks_for_list_and_status<'a>(
@@ -671,6 +694,7 @@ pub fn create_task_full_registry(
     let body = body_with_parent_section(options.body, options.parent.as_deref());
 
     let now = timestamp_string();
+    let sort_order = next_sort_order_in_column(tasks_dir, &list, options.status)?;
     let mut rng = rand::thread_rng();
     for _ in 0..100 {
         let id = format!("{:06x}", rng.gen_range(0..=0xFFFFFFu32));
@@ -689,7 +713,7 @@ pub fn create_task_full_registry(
                 needs_attention: false,
                 attention_reason: String::new(),
                 attention_from: Vec::new(),
-                sort_order: 0,
+                sort_order,
             },
             body: body.clone(),
         };
@@ -1188,7 +1212,7 @@ pub fn reorder_task_in_column(tasks_dir: &Path, id: &str, up: bool) -> Result<()
             .iter()
             .position(|task| &task.frontmatter.id == peer_id)
             .expect("peer task must exist");
-        tasks[peer_idx].frontmatter.sort_order = (rank as i64) * 1000;
+        tasks[peer_idx].frontmatter.sort_order = (rank as i64) * SORT_ORDER_STEP;
         tasks[peer_idx].frontmatter.updated_at = now.clone();
         save_task(tasks_dir, &tasks[peer_idx])?;
     }
