@@ -27,7 +27,32 @@ Task trackers live somewhere else. This one lives next to the code, in the same 
 
 ## Install
 
+### Prebuilt binary
+
+Download the archive for your platform from the [latest release](https://github.com/motionharvest/what/releases/latest), unpack it, and put `what` somewhere on your `PATH`:
+
+```bash
+tar xzf what-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install what-v0.1.0-x86_64-unknown-linux-gnu/what /usr/local/bin/
+```
+
+Builds are published for Linux (x86_64, glibc and static musl), macOS (Intel and Apple Silicon), and Windows (x86_64). Each release includes a `SHA256SUMS` file:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+On macOS, Gatekeeper will quarantine the unsigned binary — clear it with `xattr -d com.apple.quarantine what`.
+
+### From source
+
 Requires [Rust](https://rustup.rs/).
+
+```bash
+cargo install --git https://github.com/motionharvest/what.git
+```
+
+Or from a clone:
 
 ```bash
 git clone https://github.com/motionharvest/what.git
@@ -139,6 +164,19 @@ cargo run -- <command>   # run the CLI without installing
 | `src/tasks.rs` | Load/save, deps, labels, comments, status transitions |
 
 Domain vocabulary is defined in [CONTEXT.md](CONTEXT.md). Agent-facing conventions are in [AGENTS.md](AGENTS.md).
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, refresh the lockfile, then tag:
+
+```bash
+cargo build            # updates Cargo.lock
+git commit -am "Release v0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+Pushing the tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the tag matches `Cargo.toml`, runs the tests, builds all five targets, and publishes a GitHub release with the archives, a `SHA256SUMS` file, and generated notes. The tag must be `v` + the exact crate version or the build fails before compiling anything.
 
 ## License
 

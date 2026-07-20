@@ -1,0 +1,167 @@
+name: Release
+
+# Tagging `v0.1.0` builds binaries for every target and publishes a GitHub
+# release. The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build a release for (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tag
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare tag to package version
+        run: |
+          crate_version="$(cargo metadata --format-version 1 --no-deps \
+            | jq -r '.packages[] | select(.name == "what") | .version')"
+          tag_version="${TAG#v}"
+          if [ "$crate_version" != "$tag_version" ]; then
+            echo "::error::Tag $TAG implies version $tag_version, but Cargo.toml says $crate_version."
+            echo "::error::Bump the version in Cargo.toml (and Cargo.lock) or retag."
+            exit 1
+          fi
+          echo "Version $crate_version matches tag $TAG."
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+
+      - name: Test
+        run: cargo test --locked
+
+  build:
+    name: ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: x86_64-apple-darwin
+            os: macos-13
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - name: Install musl tools
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.target }}-cargo-
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Archives are named what-<tag>-<target>, and unpack to a directory of
+      # the same name holding the binary plus README and LICENSE.
+      - name: Package (unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          staging="what-$TAG-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/what" "$staging/"
+          cp README.md LICENSE "$staging/"
+          tar czf "$staging.tar.gz" "$staging"
+          shasum -a 256 "$staging.tar.gz" > "$staging.tar.gz.sha256"
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+
+      - name: Package (windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          staging="what-$TAG-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/what.exe" "$staging/"
+          cp README.md LICENSE "$staging/"
+          7z a "$staging.zip" "$staging"
+          sha256sum "$staging.zip" > "$staging.zip.sha256"
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            what-*.tar.gz
+            what-*.zip
+            what-*.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Collect checksums
+        working-directory: artifacts
+        run: |
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          ls -la
+
+      # --generate-notes builds the changelog from commits since the previous
+      # tag. Re-running for an existing tag replaces its assets rather than
+      # failing, so a re-run after a partial failure is safe.
+      - name: Create or update release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}

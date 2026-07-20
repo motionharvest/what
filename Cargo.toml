@@ -18,3 +18,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 rand = "0.8"
 notify = "8.2.0"
+
+# Optimize the binaries attached to releases for size.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
