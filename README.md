@@ -116,10 +116,14 @@ Three focus levels, shown in the status bar:
 | Level | Enter from | Keys |
 |-------|-----------|------|
 | **Entry** | default | type to create a task; <kbd>↓</kbd> on empty input → Lists |
-| **Lists** | <kbd>↓</kbd> from Entry | <kbd>tab</kbd>/<kbd>←</kbd>/<kbd>→</kbd> switch list; <kbd>↓</kbd> → Status; <kbd>esc</kbd> → Entry |
+| **Lists** | <kbd>↓</kbd> from Entry | <kbd>tab</kbd>/<kbd>←</kbd>/<kbd>→</kbd> switch list; <kbd>n</kbd> new, <kbd>r</kbd> rename, <kbd>d</kbd> delete; <kbd>↓</kbd> → Status; <kbd>esc</kbd> → Entry |
 | **Status** | <kbd>↓</kbd> from Lists | <kbd>tab</kbd>/<kbd>←</kbd>/<kbd>→</kbd> switch tab; <kbd>↑</kbd>/<kbd>↓</kbd> move focus; <kbd>esc</kbd> → Lists |
 
 On a focused task: <kbd>a</kbd> action mode, <kbd>v</kbd> details, <kbd>Enter</kbd> edit in `$EDITOR`, <kbd>Delete</kbd> delete, <kbd>F2</kbd> structured entry form. In action mode, <kbd>←</kbd>/<kbd>→</kbd> step status, <kbd>↑</kbd>/<kbd>↓</kbd> reorder, <kbd>b</kbd>/<kbd>r</kbd>/<kbd>i</kbd>/<kbd>s</kbd>/<kbd>d</kbd> jump directly to a status.
+
+Lists are managed from the board too. Click the `+` left of the list tabs (or press <kbd>n</kbd>) to create one; <kbd>r</kbd> renames the active list, keeping its slug; <kbd>d</kbd> deletes it, and when it still holds tasks the confirmation picks a list to move them to with <kbd>←</kbd>/<kbd>→</kbd>. The default Inbox and the last remaining list cannot be deleted.
+
+The board scrolls with the mouse wheel as well as the arrow keys.
 
 Tasks whose dependencies just completed are flagged with `!` until you click to acknowledge. Edits made by the CLI while the board is open refresh automatically — the board watches `.what/`.
 

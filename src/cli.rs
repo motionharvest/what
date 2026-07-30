@@ -46,12 +46,12 @@ Add / update flags:
   --body-file PATH             Read body from file (- for stdin)
   --append-body-file PATH      Append body text from file (- for stdin)
   --stdin                      Read body from stdin (alias for --body-file -)
-  --list NAME                  Target list (default: Inbox)
+  --list NAME                  Target list slug or display name (default: Inbox)
   --status STATUS              Task status (default: backlog)
   --deps id1,id2               Initial dependencies (repeatable; comma or space separated)
   --deps=id1,id2               Same as --deps id1,id2
   --label LABEL                Label to apply (repeatable)
-  --parent ID                  Parent task id
+  --parent ID                  Parent task id (on update, --parent "" clears it)
   --silent                     Print only task id on create
 
 List / ready flags:
@@ -674,6 +674,14 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
                 .as_deref()
                 .map(tasks::parse_status)
                 .transpose()?;
+            // `--parent ""` clears the parent; any other value sets it.
+            let parent = flags.parent.map(|value| {
+                if value.trim().is_empty() {
+                    tasks::ParentUpdate::Clear
+                } else {
+                    tasks::ParentUpdate::Set(value)
+                }
+            });
             let task = tasks::update_task(
                 tasks_dir,
                 id,
@@ -683,6 +691,7 @@ pub fn run(args: &[String], tasks_dir: &Path) -> Result<String> {
                     status,
                     list: flags.list,
                     add_labels: flags.labels,
+                    parent,
                 },
             )?;
             out.push_str(&format!("Updated {}\n", task.frontmatter.id));
@@ -1308,6 +1317,212 @@ mod tests {
             .expect("array")
             .iter()
             .all(|row| row["slug"] != "epic-auth"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_silent(dir: &std::path::Path, title: &str) -> String {
+        run(
+            &[
+                "add".to_string(),
+                title.to_string(),
+                "--silent".to_string(),
+            ],
+            dir,
+        )
+        .expect("add task")
+        .trim()
+        .to_string()
+    }
+
+    #[test]
+    fn cli_update_sets_and_clears_parent() {
+        let dir = temp_tasks_dir();
+        let parent_id = add_silent(&dir, "Phase parent");
+        let child_id = add_silent(&dir, "Child slice");
+
+        run(
+            &[
+                "update".to_string(),
+                child_id.clone(),
+                "--parent".to_string(),
+                parent_id.clone(),
+            ],
+            &dir,
+        )
+        .expect("update sets parent");
+
+        let child = tasks::find_task(&dir, &child_id)
+            .expect("find")
+            .expect("child exists");
+        assert_eq!(child.frontmatter.parent.as_deref(), Some(parent_id.as_str()));
+
+        // `what children <pid>` is the whole point of setting parent after the fact.
+        let children = run(&["children".to_string(), parent_id.clone()], &dir).expect("children");
+        assert!(
+            children.contains(&child_id),
+            "children output should list the child: {children}"
+        );
+
+        run(
+            &[
+                "update".to_string(),
+                child_id.clone(),
+                "--parent".to_string(),
+                String::new(),
+            ],
+            &dir,
+        )
+        .expect("update clears parent");
+        let child = tasks::find_task(&dir, &child_id)
+            .expect("find")
+            .expect("child exists");
+        assert_eq!(child.frontmatter.parent, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_update_rejects_unknown_parent_and_self_parent() {
+        let dir = temp_tasks_dir();
+        let id = add_silent(&dir, "Lonely task");
+
+        let err = run(
+            &[
+                "update".to_string(),
+                id.clone(),
+                "--parent".to_string(),
+                "aaaaaa".to_string(),
+            ],
+            &dir,
+        )
+        .expect_err("unknown parent must fail");
+        assert!(
+            err.to_string().contains("aaaaaa"),
+            "error should name the missing parent: {err}"
+        );
+
+        let err = run(
+            &[
+                "update".to_string(),
+                id.clone(),
+                "--parent".to_string(),
+                id.clone(),
+            ],
+            &dir,
+        )
+        .expect_err("self parent must fail");
+        assert!(
+            err.to_string().contains("own parent"),
+            "error should explain self-parenting: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_update_list_accepts_slug_or_display_name() {
+        let dir = temp_tasks_dir();
+        run(
+            &[
+                "lists".to_string(),
+                "add".to_string(),
+                "cleanup".to_string(),
+                "Phase: Cleanup — one-off fixes".to_string(),
+            ],
+            &dir,
+        )
+        .expect("lists add");
+
+        let by_slug = add_silent(&dir, "Moved by slug");
+        run(
+            &[
+                "update".to_string(),
+                by_slug.clone(),
+                "--list".to_string(),
+                "cleanup".to_string(),
+            ],
+            &dir,
+        )
+        .expect("update by slug");
+        let task = tasks::find_task(&dir, &by_slug)
+            .expect("find")
+            .expect("task exists");
+        assert_eq!(task.frontmatter.list, "Phase: Cleanup — one-off fixes");
+
+        let by_name = add_silent(&dir, "Moved by display name");
+        run(
+            &[
+                "update".to_string(),
+                by_name.clone(),
+                "--list".to_string(),
+                "Phase: Cleanup — one-off fixes".to_string(),
+            ],
+            &dir,
+        )
+        .expect("update by display name");
+        let task = tasks::find_task(&dir, &by_name)
+            .expect("find")
+            .expect("task exists");
+        assert_eq!(task.frontmatter.list, "Phase: Cleanup — one-off fixes");
+
+        // add takes the slug too, not just the display name.
+        let created = run(
+            &[
+                "add".to_string(),
+                "Created on slug".to_string(),
+                "--list".to_string(),
+                "cleanup".to_string(),
+                "--silent".to_string(),
+            ],
+            &dir,
+        )
+        .expect("add by slug");
+        let task = tasks::find_task(&dir, created.trim())
+            .expect("find")
+            .expect("task exists");
+        assert_eq!(task.frontmatter.list, "Phase: Cleanup — one-off fixes");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_unmatched_list_errors_instead_of_silently_using_inbox() {
+        let dir = temp_tasks_dir();
+        let id = add_silent(&dir, "Stays put");
+
+        let err = run(
+            &[
+                "update".to_string(),
+                id.clone(),
+                "--list".to_string(),
+                "nope".to_string(),
+            ],
+            &dir,
+        )
+        .expect_err("unknown list must fail");
+        assert!(
+            err.to_string().contains("nope"),
+            "error should name the unmatched list: {err}"
+        );
+
+        // The failed update must not have moved or otherwise touched the task.
+        let task = tasks::find_task(&dir, &id)
+            .expect("find")
+            .expect("task exists");
+        assert_eq!(task.frontmatter.list, "Inbox");
+
+        let err = run(
+            &[
+                "add".to_string(),
+                "Never created".to_string(),
+                "--list".to_string(),
+                "nope".to_string(),
+            ],
+            &dir,
+        )
+        .expect_err("unknown list must fail on add too");
+        assert!(err.to_string().contains("nope"), "error should name it: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

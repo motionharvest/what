@@ -134,6 +134,15 @@ pub struct CreateTaskOptions<'a> {
     pub parent: Option<String>,
 }
 
+/// How an update should touch the `parent` field. Distinguishes "leave it
+/// alone" (`None` on the options struct) from "set it" and "unset it", which a
+/// bare `Option<String>` cannot express.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParentUpdate {
+    Set(String),
+    Clear,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateTaskOptions {
     pub body: Option<String>,
@@ -141,6 +150,7 @@ pub struct UpdateTaskOptions {
     pub status: Option<Status>,
     pub list: Option<String>,
     pub add_labels: Vec<String>,
+    pub parent: Option<ParentUpdate>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -411,7 +421,7 @@ pub fn remove_list(
     let task_count = count_tasks_in_list(&tasks, &entry.display_name);
     let target_name = match reassign_to {
         Some(name) => {
-            let resolved = resolve_list_name(&registry, name);
+            let resolved = resolve_list_key(&registry, name)?;
             if resolved == entry.display_name {
                 bail!("Reassign target must be a different list");
             }
@@ -441,12 +451,21 @@ pub fn remove_list(
     Ok(entry)
 }
 
-pub fn resolve_list_name(registry: &[ListEntry], name: &str) -> String {
-    if name.trim().is_empty() || !validate_list_name(registry, name) {
-        DEFAULT_LIST_NAME.to_string()
-    } else {
-        name.to_string()
+/// Resolve a caller-supplied list reference to its display name, accepting
+/// either the slug or the display name. An empty reference means "no list
+/// given" and falls back to the default; anything else that matches nothing is
+/// an error rather than a silent fallback, so a mistyped `--list` cannot
+/// quietly drop a task into the Inbox.
+pub fn resolve_list_key(registry: &[ListEntry], name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(DEFAULT_LIST_NAME.to_string());
     }
+    find_list_entry(registry, name)
+        .map(|entry| entry.display_name.clone())
+        .ok_or_else(|| {
+            anyhow!("List `{name}` not found. Run `what lists` to see available lists")
+        })
 }
 
 pub fn normalize_task_lists(
@@ -665,7 +684,7 @@ pub fn create_task_full_registry(
     fs::create_dir_all(tasks_dir)?;
 
     let registry = load_list_registry(registry_path)?;
-    let list = resolve_list_name(&registry, options.list);
+    let list = resolve_list_key(&registry, options.list)?;
 
     for dep in &options.depends_on {
         validate_task_id(dep)?;
@@ -976,7 +995,23 @@ pub fn update_task(tasks_dir: &Path, id: &str, options: UpdateTaskOptions) -> Re
         }
     }
     if let Some(list) = options.list {
-        task.frontmatter.list = resolve_list_name(&registry, &list);
+        task.frontmatter.list = resolve_list_key(&registry, &list)?;
+    }
+    match options.parent {
+        Some(ParentUpdate::Set(parent)) => {
+            let parent = resolve_task_id(&parent)?;
+            validate_task_id(&parent)?;
+            if parent == task.frontmatter.id {
+                bail!("Task `{}` cannot be its own parent", task.frontmatter.id);
+            }
+            find_task(tasks_dir, &parent)?
+                .ok_or_else(|| anyhow!("Parent task `{parent}` not found"))?;
+            task.frontmatter.parent = Some(parent);
+        }
+        Some(ParentUpdate::Clear) => {
+            task.frontmatter.parent = None;
+        }
+        None => {}
     }
     for label in options.add_labels {
         let label = label.trim();

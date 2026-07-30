@@ -56,6 +56,31 @@ struct EntryForm {
     field: EntryField,
 }
 
+/// Which list-lifecycle operation the list form is collecting input for.
+#[derive(Clone, PartialEq, Eq)]
+enum ListFormMode {
+    Create,
+    Rename {
+        key: String,
+    },
+    Delete {
+        key: String,
+        display_name: String,
+        task_count: usize,
+    },
+}
+
+struct ListForm {
+    mode: ListFormMode,
+    /// Display name being typed. Unused by Delete, which takes no text.
+    name: String,
+    name_cursor: usize,
+    /// Display names a delete can move orphaned tasks to; empty when the list
+    /// being deleted has no tasks.
+    reassign: Vec<String>,
+    reassign_idx: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EnterAction {
     Submit,
@@ -188,6 +213,7 @@ struct App {
     blocked_modal: Option<Vec<BlockedDependency>>,
     detail_task_id: Option<String>,
     entry_form: Option<EntryForm>,
+    list_form: Option<ListForm>,
     active_tab: tasks::Status,
     focus_level: FocusLevel,
     task_scroll_offset: usize,
@@ -219,6 +245,7 @@ impl App {
             blocked_modal: None,
             detail_task_id: None,
             entry_form: None,
+            list_form: None,
             active_tab: tasks::Status::Backlog,
             focus_level: FocusLevel::Entry,
             task_scroll_offset: 0,
@@ -390,6 +417,208 @@ impl App {
         }
     }
 
+    fn active_list_entry(&self) -> Option<&tasks::ListEntry> {
+        self.lists
+            .iter()
+            .find(|entry| entry.display_name == self.active_list)
+    }
+
+    fn open_list_create_form(&mut self) {
+        self.list_form = Some(ListForm {
+            mode: ListFormMode::Create,
+            name: String::new(),
+            name_cursor: 0,
+            reassign: Vec::new(),
+            reassign_idx: 0,
+        });
+    }
+
+    fn open_list_rename_form(&mut self) {
+        let Some(entry) = self.active_list_entry() else {
+            self.status_line = Some("No list selected to rename".to_string());
+            return;
+        };
+        let name = entry.display_name.clone();
+        self.list_form = Some(ListForm {
+            mode: ListFormMode::Rename {
+                key: entry.slug.clone(),
+            },
+            name_cursor: name.len(),
+            name,
+            reassign: Vec::new(),
+            reassign_idx: 0,
+        });
+    }
+
+    fn open_list_delete_form(&mut self) {
+        let Some(entry) = self.active_list_entry() else {
+            self.status_line = Some("No list selected to delete".to_string());
+            return;
+        };
+
+        // Mirror the guards in tasks::remove_list so the form is never opened
+        // for a delete that cannot succeed.
+        if entry.slug == "default" {
+            self.status_line = Some("Cannot delete the default Inbox list".to_string());
+            return;
+        }
+        if self.lists.len() == 1 {
+            self.status_line = Some("Cannot delete the last list".to_string());
+            return;
+        }
+
+        let display_name = entry.display_name.clone();
+        let key = entry.slug.clone();
+        let task_count = tasks::count_tasks_in_list(&self.tasks, &display_name);
+        let reassign: Vec<String> = if task_count > 0 {
+            self.lists
+                .iter()
+                .filter(|other| other.display_name != display_name)
+                .map(|other| other.display_name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        self.list_form = Some(ListForm {
+            mode: ListFormMode::Delete {
+                key,
+                display_name,
+                task_count,
+            },
+            name: String::new(),
+            name_cursor: 0,
+            reassign,
+            reassign_idx: 0,
+        });
+    }
+
+    fn submit_list_form(&mut self) {
+        let Some(form) = self.list_form.take() else {
+            return;
+        };
+
+        let name = form.name.trim().to_string();
+        let result = match &form.mode {
+            ListFormMode::Create => {
+                tasks::add_list(self.tasks_dir, None, &name).map(|entry| {
+                    (
+                        entry.display_name.clone(),
+                        format!("Created list {}", entry.display_name),
+                    )
+                })
+            }
+            ListFormMode::Rename { key } => tasks::rename_list(self.tasks_dir, key, &name)
+                .map(|entry| {
+                    (
+                        entry.display_name.clone(),
+                        format!("Renamed list to {}", entry.display_name),
+                    )
+                }),
+            ListFormMode::Delete {
+                key,
+                display_name,
+                task_count,
+            } => {
+                let target = form.reassign.get(form.reassign_idx).cloned();
+                tasks::remove_list(self.tasks_dir, key, target.as_deref()).map(|_| {
+                    let moved = match (*task_count, target.as_deref()) {
+                        (0, _) => String::new(),
+                        (n, Some(to)) => format!(" ({n} task(s) moved to {to})"),
+                        (n, None) => format!(" ({n} task(s) moved to Inbox)"),
+                    };
+                    (
+                        target.unwrap_or_else(|| tasks::DEFAULT_LIST_NAME.to_string()),
+                        format!("Deleted list {display_name}{moved}"),
+                    )
+                })
+            }
+        };
+
+        match result {
+            Ok((active_list, message)) => {
+                self.refresh_list();
+                // Follow the list the operation landed on: the new one on
+                // create, the renamed one on rename, the reassign target on
+                // delete.
+                if self
+                    .lists
+                    .iter()
+                    .any(|entry| entry.display_name == active_list)
+                {
+                    self.set_active_list(active_list);
+                }
+                self.focus_lists();
+                self.status_line = Some(message);
+            }
+            Err(err) => {
+                self.list_form = Some(form);
+                self.status_line = Some(err.to_string());
+            }
+        }
+    }
+
+    fn handle_list_form_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if matches!(key.code, KeyCode::Esc) {
+            self.list_form = None;
+            return KeyOutcome::Handled;
+        }
+        if matches!(key.code, KeyCode::Enter) {
+            self.submit_list_form();
+            return KeyOutcome::Handled;
+        }
+
+        let Some(form) = self.list_form.as_mut() else {
+            return KeyOutcome::Handled;
+        };
+
+        // Delete has no text field; its arrows pick the reassign target.
+        if matches!(form.mode, ListFormMode::Delete { .. }) {
+            if !form.reassign.is_empty() {
+                match key.code {
+                    KeyCode::Left | KeyCode::Up | KeyCode::BackTab => {
+                        form.reassign_idx = if form.reassign_idx == 0 {
+                            form.reassign.len() - 1
+                        } else {
+                            form.reassign_idx - 1
+                        };
+                    }
+                    KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                        form.reassign_idx = (form.reassign_idx + 1) % form.reassign.len();
+                    }
+                    _ => {}
+                }
+            }
+            return KeyOutcome::Handled;
+        }
+
+        match key.code {
+            KeyCode::Left => {
+                form.name_cursor = prev_char_boundary(&form.name, form.name_cursor);
+            }
+            KeyCode::Right => {
+                form.name_cursor = next_char_boundary(&form.name, form.name_cursor);
+            }
+            KeyCode::Home => form.name_cursor = 0,
+            KeyCode::End => form.name_cursor = form.name.len(),
+            KeyCode::Backspace if form.name_cursor > 0 => {
+                let prev = prev_char_boundary(&form.name, form.name_cursor);
+                form.name.drain(prev..form.name_cursor);
+                form.name_cursor = prev;
+            }
+            KeyCode::Delete if form.name_cursor < form.name.len() => {
+                let next = next_char_boundary(&form.name, form.name_cursor);
+                form.name.drain(form.name_cursor..next);
+            }
+            KeyCode::Char(c) => {
+                form.name.insert(form.name_cursor, c);
+                form.name_cursor += c.len_utf8();
+            }
+            _ => {}
+        }
+        KeyOutcome::Handled
+    }
+
     fn handle_entry_form_key(&mut self, key: KeyEvent) -> KeyOutcome {
         if matches!(key.code, KeyCode::Esc) {
             self.entry_form = None;
@@ -536,6 +765,10 @@ impl App {
             return self.handle_entry_form_key(key);
         }
 
+        if self.list_form.is_some() {
+            return self.handle_list_form_key(key);
+        }
+
         if self.task_action_mode {
             self.focus_status();
             match key.code {
@@ -565,6 +798,12 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char(c) if self.focus_level == FocusLevel::Lists => match c {
+                'n' | 'N' => self.open_list_create_form(),
+                'r' | 'R' => self.open_list_rename_form(),
+                'd' | 'D' => self.open_list_delete_form(),
+                _ => {}
+            },
             KeyCode::Char(c) => {
                 if (c == 'a' || c == 'A') && self.focused_task.is_some() && self.task.is_empty() {
                     self.focus_status();
@@ -866,6 +1105,28 @@ impl App {
         self.ensure_focused_task_visible(area, ScrollDirection::Up);
     }
 
+    /// Visible board rows and the largest scroll offset that still keeps the
+    /// last task line on screen.
+    fn board_scroll_bounds(&self, area: Rect) -> (usize, usize) {
+        let metrics = ui_metrics(area, self.prompt.len(), &self.task);
+        let board_height = content_bottom(area).saturating_sub(metrics.board_y);
+        let visible_height = board_height.saturating_sub(BOARD_HEADER_ROWS) as usize;
+        let total_lines = build_board_content(self, area.width).task_lines.len();
+        (visible_height, total_lines.saturating_sub(visible_height))
+    }
+
+    /// Scroll the board viewport by `delta` lines without moving the focused
+    /// task, the way a mouse wheel is expected to behave.
+    fn scroll_board(&mut self, area: Rect, delta: isize) {
+        let (visible_height, max_scroll) = self.board_scroll_bounds(area);
+        if visible_height == 0 {
+            self.task_scroll_offset = 0;
+            return;
+        }
+        let target = self.task_scroll_offset as isize + delta;
+        self.task_scroll_offset = target.clamp(0, max_scroll as isize) as usize;
+    }
+
     fn ensure_focused_task_visible(&mut self, area: Rect, direction: ScrollDirection) {
         let Some(focused_id) = self.focused_task.clone() else {
             return;
@@ -961,8 +1222,20 @@ impl App {
             return MouseOutcome::Handled;
         }
 
-        if self.entry_form.is_some() {
+        if self.entry_form.is_some() || self.list_form.is_some() {
             return MouseOutcome::Handled;
+        }
+
+        match m.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll_board(area, MOUSE_SCROLL_LINES);
+                return MouseOutcome::Handled;
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_board(area, -MOUSE_SCROLL_LINES);
+                return MouseOutcome::Handled;
+            }
+            _ => {}
         }
 
         if !matches!(m.kind, MouseEventKind::Down(_)) {
@@ -977,6 +1250,19 @@ impl App {
         }
 
         let list_counts = list_tab_counts(&self.tasks, &self.lists);
+        if new_list_tab_hit(
+            area,
+            metrics.list_tabs_y,
+            &self.lists,
+            &list_counts,
+            m.column,
+            m.row,
+        ) {
+            self.focus_lists();
+            self.open_list_create_form();
+            return MouseOutcome::Handled;
+        }
+
         if let Some(list_name) = list_tab_at_position(
             area,
             metrics.list_tabs_y,
@@ -1186,6 +1472,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
                         app.detail_task_id = None;
                     } else if app.entry_form.is_some() {
                         app.entry_form = None;
+                    } else if app.list_form.is_some() {
+                        app.list_form = None;
                     } else if app.task_action_mode {
                         app.task_action_mode = false;
                     } else if app.focused_task.is_some() {
@@ -1269,6 +1557,9 @@ const BOARD_ID_WIDTH: usize = 8;
 const BOARD_DATE_WIDTH: usize = 20;
 const BOARD_DETAILED_WIDTH: usize = 8;
 const BOARD_HEADER_ROWS: u16 = 2;
+/// Board lines moved per mouse wheel notch. A task row plus its divider is two
+/// lines, so three keeps a notch just past one task without feeling sluggish.
+const MOUSE_SCROLL_LINES: isize = 3;
 
 #[derive(Clone)]
 struct TaskLineRange {
@@ -1616,6 +1907,10 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     let hint = if app.entry_form.is_some() {
         "tab to move fields, enter on notes opens editor, F3 submits"
+    } else if app.list_form.is_some() {
+        "enter confirms | esc cancels"
+    } else if app.focus_level == FocusLevel::Lists {
+        "n new list | r rename | d delete | ←/→ switch lists | click + for new"
     } else {
         "enter submit | F2 entry form | enter/click select task, again edit | v details"
     };
@@ -1716,6 +2011,14 @@ fn ui(f: &mut Frame, app: &mut App) {
         f.render_widget(
             Paragraph::new(cap_line),
             Rect::new(0, list_cap_y, area.width, 1),
+        );
+    }
+
+    let new_list_rect = new_list_tab_rect(area, list_tabs_y, &app.lists, &list_counts);
+    if new_list_rect.width > 0 && list_tabs_y < content_bottom {
+        f.render_widget(
+            Paragraph::new(NEW_LIST_TAB_LABEL).style(Style::default().fg(TEXT_GRAY)),
+            new_list_rect,
         );
     }
 
@@ -1893,6 +2196,61 @@ fn ui(f: &mut Frame, app: &mut App) {
                 .wrap(Wrap { trim: false }),
             modal,
         );
+    } else if let Some(form) = &app.list_form {
+        let modal = centered_rect(70, 40, area);
+        f.render_widget(Clear, modal);
+
+        let (title, lines) = match &form.mode {
+            ListFormMode::Create => (
+                "New List",
+                vec![
+                    Line::from(format!("{LIST_FORM_NAME_PREFIX}{}", form.name)),
+                    Line::from(""),
+                    Line::from("The slug is derived from the name automatically."),
+                    Line::from(""),
+                    Line::from("Enter creates, Esc cancels"),
+                ],
+            ),
+            ListFormMode::Rename { key } => (
+                "Rename List",
+                vec![
+                    Line::from(format!("{LIST_FORM_NAME_PREFIX}{}", form.name)),
+                    Line::from(""),
+                    Line::from(format!("slug stays `{key}`; tasks follow the new name.")),
+                    Line::from(""),
+                    Line::from("Enter renames, Esc cancels"),
+                ],
+            ),
+            ListFormMode::Delete {
+                display_name,
+                task_count,
+                ..
+            } => {
+                let mut lines = vec![Line::from(format!("Delete list `{display_name}`?")), Line::from("")];
+                if *task_count == 0 {
+                    lines.push(Line::from("It holds no tasks."));
+                } else {
+                    let target = form
+                        .reassign
+                        .get(form.reassign_idx)
+                        .map(String::as_str)
+                        .unwrap_or(tasks::DEFAULT_LIST_NAME);
+                    lines.push(Line::from(format!(
+                        "{task_count} task(s) move to: {target}  (←/→ to change)"
+                    )));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from("Enter deletes, Esc cancels"));
+                ("Delete List", lines)
+            }
+        };
+
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().title(title).borders(Borders::ALL))
+                .wrap(Wrap { trim: false }),
+            modal,
+        );
     } else if let Some(deps) = &app.blocked_modal {
         let modal = centered_rect(60, 50, area);
         f.render_widget(Clear, modal);
@@ -1936,6 +2294,18 @@ fn ui(f: &mut Frame, app: &mut App) {
             cursor_x.min(area.width.saturating_sub(1)),
             cursor_y.min(max_cursor_y),
         );
+    } else if let Some(form) = &app.list_form {
+        // Delete takes no typed input, so it gets no cursor.
+        if !matches!(form.mode, ListFormMode::Delete { .. }) {
+            let modal = centered_rect(70, 40, area);
+            let col = form.name_cursor.min(form.name.len()) as u16;
+            let cursor_x = modal.x + 1 + LIST_FORM_NAME_PREFIX.len() as u16 + col;
+            let cursor_y = modal.y + 1;
+            f.set_cursor(
+                cursor_x.min(area.width.saturating_sub(1)),
+                cursor_y.min(content_bottom.saturating_sub(1)),
+            );
+        }
     } else if app.focus_level == FocusLevel::Entry {
         let cursor_byte = app.task_cursor.min(app.task.len());
         let (cursor_row, cursor_col) = input_cursor_visual_position(&app.task, cursor_byte, wrap_width);
@@ -2226,6 +2596,9 @@ fn tab_counts(tasks: &[tasks::TaskDocument], active_list: &str) -> Vec<usize> {
     counts
 }
 
+const NEW_LIST_TAB_LABEL: &str = "  +  ";
+const LIST_FORM_NAME_PREFIX: &str = "name: ";
+
 fn list_tab_label(name: &str, count: usize) -> String {
     format!("   {name} ({count})   ")
 }
@@ -2265,6 +2638,36 @@ fn list_tab_rects(
     }
 
     rects
+}
+
+/// The `+` affordance that sits immediately left of the right-aligned list tab
+/// group. Zero width when the list tabs already fill the row, in which case it
+/// is neither drawn nor clickable.
+fn new_list_tab_rect(
+    area: Rect,
+    list_tabs_y: u16,
+    lists: &[tasks::ListEntry],
+    counts: &[usize],
+) -> Rect {
+    let tabs = list_tab_rects(area, list_tabs_y, lists, counts);
+    let group_x = tabs.first().map(|rect| rect.x).unwrap_or(area.width);
+    let width = NEW_LIST_TAB_LABEL.chars().count() as u16;
+    if group_x < width {
+        return Rect::new(0, list_tabs_y, 0, 1);
+    }
+    Rect::new(group_x - width, list_tabs_y, width, 1)
+}
+
+fn new_list_tab_hit(
+    area: Rect,
+    list_tabs_y: u16,
+    lists: &[tasks::ListEntry],
+    counts: &[usize],
+    x: u16,
+    y: u16,
+) -> bool {
+    let rect = new_list_tab_rect(area, list_tabs_y, lists, counts);
+    rect.width > 0 && y == rect.y && x >= rect.x && x < rect.x + rect.width
 }
 
 fn list_tab_at_position(
@@ -2581,6 +2984,7 @@ mod cli_tests {
             blocked_modal: None,
             detail_task_id: None,
             entry_form: None,
+            list_form: None,
             active_tab: tasks::Status::InProgress,
             focus_level: FocusLevel::Entry,
             task_scroll_offset: 0,
@@ -3097,6 +3501,7 @@ mod cli_tests {
             blocked_modal: None,
             detail_task_id: None,
             entry_form: None,
+            list_form: None,
             active_tab: tasks::Status::Backlog,
             focus_level: FocusLevel::Status,
             task_scroll_offset: 0,
@@ -3109,5 +3514,285 @@ mod cli_tests {
         app.task_scroll_offset = 4;
         app.ensure_focused_task_visible(area, ScrollDirection::Up);
         assert_eq!(app.task_scroll_offset, 2);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_board_within_bounds() {
+        let area = Rect::new(0, 0, 120, 14);
+        let mut app = App {
+            prompt: "Task:".to_string(),
+            task: String::new(),
+            task_cursor: 0,
+            sent_at: None,
+            tasks: (0..5)
+                .map(|idx| sample_task(&format!("id{idx:04}"), &format!("Task {idx}"), tasks::Status::Backlog))
+                .collect(),
+            lists: vec![tasks::ListEntry {
+                slug: "inbox".to_string(),
+                display_name: tasks::DEFAULT_LIST_NAME.to_string(),
+            }],
+            active_list: tasks::DEFAULT_LIST_NAME.to_string(),
+            list_load_warnings: Vec::new(),
+            status_line: None,
+            tasks_dir: Path::new(tasks::WHAT_DIR),
+            focused_task: None,
+            task_action_mode: false,
+            blocked_modal: None,
+            detail_task_id: None,
+            entry_form: None,
+            list_form: None,
+            active_tab: tasks::Status::Backlog,
+            focus_level: FocusLevel::Status,
+            task_scroll_offset: 0,
+        };
+
+        let (visible_height, max_scroll) = app.board_scroll_bounds(area);
+        assert!(visible_height > 0 && max_scroll > 0, "fixture must overflow the board");
+
+        app.scroll_board(area, MOUSE_SCROLL_LINES);
+        assert_eq!(app.task_scroll_offset, (MOUSE_SCROLL_LINES as usize).min(max_scroll));
+
+        // Wheeling past the end stops at the last screenful.
+        for _ in 0..10 {
+            app.scroll_board(area, MOUSE_SCROLL_LINES);
+        }
+        assert_eq!(app.task_scroll_offset, max_scroll);
+
+        // Wheeling back up stops at the top rather than underflowing.
+        for _ in 0..10 {
+            app.scroll_board(area, -MOUSE_SCROLL_LINES);
+        }
+        assert_eq!(app.task_scroll_offset, 0);
+    }
+
+    #[test]
+    fn mouse_wheel_does_not_move_focus() {
+        let area = Rect::new(0, 0, 120, 14);
+        let mut app = App {
+            prompt: "Task:".to_string(),
+            task: String::new(),
+            task_cursor: 0,
+            sent_at: None,
+            tasks: (0..5)
+                .map(|idx| sample_task(&format!("id{idx:04}"), &format!("Task {idx}"), tasks::Status::Backlog))
+                .collect(),
+            lists: vec![tasks::ListEntry {
+                slug: "inbox".to_string(),
+                display_name: tasks::DEFAULT_LIST_NAME.to_string(),
+            }],
+            active_list: tasks::DEFAULT_LIST_NAME.to_string(),
+            list_load_warnings: Vec::new(),
+            status_line: None,
+            tasks_dir: Path::new(tasks::WHAT_DIR),
+            focused_task: Some("id0000".to_string()),
+            task_action_mode: true,
+            blocked_modal: None,
+            detail_task_id: None,
+            entry_form: None,
+            list_form: None,
+            active_tab: tasks::Status::Backlog,
+            focus_level: FocusLevel::Status,
+            task_scroll_offset: 0,
+        };
+
+        let wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 12,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        app.handle_mouse(wheel, area);
+
+        assert_eq!(app.task_scroll_offset, MOUSE_SCROLL_LINES as usize);
+        assert_eq!(app.focused_task.as_deref(), Some("id0000"));
+        assert!(app.task_action_mode);
+    }
+
+    fn list_entry(slug: &str, display_name: &str) -> tasks::ListEntry {
+        tasks::ListEntry {
+            slug: slug.to_string(),
+            display_name: display_name.to_string(),
+        }
+    }
+
+    fn app_with_lists(lists: Vec<tasks::ListEntry>, active: &str) -> App {
+        App {
+            prompt: "Task:".to_string(),
+            task: String::new(),
+            task_cursor: 0,
+            sent_at: None,
+            tasks: Vec::new(),
+            lists,
+            active_list: active.to_string(),
+            list_load_warnings: Vec::new(),
+            status_line: None,
+            tasks_dir: Path::new(tasks::WHAT_DIR),
+            focused_task: None,
+            task_action_mode: false,
+            blocked_modal: None,
+            detail_task_id: None,
+            entry_form: None,
+            list_form: None,
+            active_tab: tasks::Status::Backlog,
+            focus_level: FocusLevel::Lists,
+            task_scroll_offset: 0,
+        }
+    }
+
+    #[test]
+    fn new_list_tab_sits_left_of_the_right_aligned_group() {
+        let area = Rect::new(0, 0, 120, 20);
+        let lists = vec![
+            list_entry("default", "Inbox"),
+            list_entry("cleanup", "Cleanup"),
+        ];
+        let counts = vec![2usize, 1usize];
+        let tabs = list_tab_rects(area, 5, &lists, &counts);
+        let plus = new_list_tab_rect(area, 5, &lists, &counts);
+
+        assert_eq!(plus.width, NEW_LIST_TAB_LABEL.chars().count() as u16);
+        assert_eq!(plus.y, 5);
+        assert_eq!(
+            plus.x + plus.width,
+            tabs[0].x,
+            "the + must butt up against the first tab"
+        );
+
+        assert!(new_list_tab_hit(area, 5, &lists, &counts, plus.x, 5));
+        assert!(new_list_tab_hit(area, 5, &lists, &counts, plus.x + plus.width - 1, 5));
+        // Just past the + is the first list tab, not the +.
+        assert!(!new_list_tab_hit(area, 5, &lists, &counts, tabs[0].x, 5));
+        // Wrong row.
+        assert!(!new_list_tab_hit(area, 5, &lists, &counts, plus.x, 6));
+    }
+
+    #[test]
+    fn new_list_tab_disappears_when_tabs_fill_the_row() {
+        // Narrow terminal: the list tabs alone overrun the width, so there is
+        // nowhere to put the + and it must not be drawn or clickable.
+        let area = Rect::new(0, 0, 12, 20);
+        let lists = vec![list_entry("default", "Inbox")];
+        let counts = vec![2usize];
+        let plus = new_list_tab_rect(area, 5, &lists, &counts);
+        assert_eq!(plus.width, 0);
+        assert!(!new_list_tab_hit(area, 5, &lists, &counts, 0, 5));
+    }
+
+    #[test]
+    fn list_delete_form_refuses_default_and_last_list() {
+        let mut app = app_with_lists(
+            vec![
+                list_entry("default", "Inbox"),
+                list_entry("cleanup", "Cleanup"),
+            ],
+            "Inbox",
+        );
+        app.open_list_delete_form();
+        assert!(app.list_form.is_none(), "default list must not be deletable");
+        assert!(app.status_line.as_deref().unwrap_or("").contains("default"));
+
+        let mut app = app_with_lists(vec![list_entry("only", "Only")], "Only");
+        app.open_list_delete_form();
+        assert!(app.list_form.is_none(), "last list must not be deletable");
+        assert!(app.status_line.as_deref().unwrap_or("").contains("last list"));
+    }
+
+    #[test]
+    fn list_delete_form_offers_every_other_list_as_a_reassign_target() {
+        let mut app = app_with_lists(
+            vec![
+                list_entry("default", "Inbox"),
+                list_entry("cleanup", "Cleanup"),
+                list_entry("archive", "Archive"),
+            ],
+            "Cleanup",
+        );
+        app.tasks = vec![sample_task("aaaaaa", "On cleanup", tasks::Status::Backlog)];
+        app.tasks[0].frontmatter.list = "Cleanup".to_string();
+
+        app.open_list_delete_form();
+        let form = app.list_form.as_ref().expect("delete form opens");
+        assert!(matches!(
+            &form.mode,
+            ListFormMode::Delete { display_name, task_count, .. }
+                if display_name == "Cleanup" && *task_count == 1
+        ));
+        assert_eq!(form.reassign, vec!["Inbox".to_string(), "Archive".to_string()]);
+
+        // Arrows cycle the target and wrap in both directions.
+        let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        app.handle_list_form_key(press(KeyCode::Right));
+        assert_eq!(app.list_form.as_ref().unwrap().reassign_idx, 1);
+        app.handle_list_form_key(press(KeyCode::Right));
+        assert_eq!(app.list_form.as_ref().unwrap().reassign_idx, 0);
+        app.handle_list_form_key(press(KeyCode::Left));
+        assert_eq!(app.list_form.as_ref().unwrap().reassign_idx, 1);
+
+        // Delete has no text field, so typing must not build up a name.
+        app.handle_list_form_key(press(KeyCode::Char('x')));
+        assert!(app.list_form.as_ref().unwrap().name.is_empty());
+
+        app.handle_list_form_key(press(KeyCode::Esc));
+        assert!(app.list_form.is_none(), "esc closes the form");
+    }
+
+    #[test]
+    fn list_delete_form_offers_no_targets_for_an_empty_list() {
+        let mut app = app_with_lists(
+            vec![
+                list_entry("default", "Inbox"),
+                list_entry("cleanup", "Cleanup"),
+            ],
+            "Cleanup",
+        );
+        app.open_list_delete_form();
+        let form = app.list_form.as_ref().expect("delete form opens");
+        assert!(form.reassign.is_empty());
+        assert!(matches!(&form.mode, ListFormMode::Delete { task_count: 0, .. }));
+    }
+
+    #[test]
+    fn list_rename_form_prefills_the_current_name_and_edits_it() {
+        let mut app = app_with_lists(
+            vec![
+                list_entry("default", "Inbox"),
+                list_entry("cleanup", "Cleanup"),
+            ],
+            "Cleanup",
+        );
+        app.open_list_rename_form();
+        let form = app.list_form.as_ref().expect("rename form opens");
+        assert_eq!(form.name, "Cleanup");
+        assert_eq!(form.name_cursor, "Cleanup".len());
+        assert!(matches!(&form.mode, ListFormMode::Rename { key } if key == "cleanup"));
+
+        let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        app.handle_list_form_key(press(KeyCode::Backspace));
+        app.handle_list_form_key(press(KeyCode::Char('!')));
+        assert_eq!(app.list_form.as_ref().unwrap().name, "Cleanu!");
+    }
+
+    #[test]
+    fn list_keys_only_bind_while_the_list_row_is_focused() {
+        let area = Rect::new(0, 0, 120, 20);
+        let lists = vec![
+            list_entry("default", "Inbox"),
+            list_entry("cleanup", "Cleanup"),
+        ];
+        let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+
+        let mut app = app_with_lists(lists.clone(), "Cleanup");
+        app.handle_key(press(KeyCode::Char('n')), area);
+        assert!(matches!(
+            app.list_form.as_ref().map(|f| &f.mode),
+            Some(ListFormMode::Create)
+        ));
+
+        // With the entry input focused the same key is just text.
+        let mut app = app_with_lists(lists, "Cleanup");
+        app.focus_level = FocusLevel::Entry;
+        app.handle_key(press(KeyCode::Char('n')), area);
+        assert!(app.list_form.is_none());
+        assert_eq!(app.task, "n");
     }
 }

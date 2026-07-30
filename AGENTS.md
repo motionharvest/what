@@ -70,16 +70,17 @@ Three focus levels (see status bar hints):
 | Level | Enter from | Keys |
 |-------|------------|------|
 | **Entry** | default | type to create; ↓ (empty input) → Lists |
-| **Lists** | ↓ from Entry | tab/←/→ switch list; ↓ → Status; esc → Entry |
+| **Lists** | ↓ from Entry | tab/←/→ switch list; `n` new, `r` rename, `d` delete; ↓ → Status; esc → Entry |
 | **Status** | ↓ from Lists | tab/←/→ switch status tab; ↑/↓ move task focus; esc → Lists |
 
 Task board behavior:
 
 - Filtered by **active list** + **active status tab**
-- **Scrollable** task list: ↑/↓ scroll one task at a time when the next/previous row is off screen; column header stays fixed
+- **Scrollable** task list: ↑/↓ scroll one task at a time when the next/previous row is off screen; mouse wheel scrolls the viewport 3 lines per notch without moving focus; column header stays fixed
 - Scroll resets when switching list or status tab
 - Click a task → action mode; click again → external editor (`VISUAL` / `EDITOR`, else `micro` or `nano`)
 - `a` action mode, `v` details modal, `Delete` delete task, `F2` structured entry form
+- List lifecycle from the tab strip: click `+` (left of the tabs) or `n` to create, `r` to rename (slug is preserved), `d` to delete — delete confirms and, when the list holds tasks, picks a reassign target with ←/→; the default Inbox and the last list are protected
 - Tasks with completed dependencies show `!` until clicked (acknowledge)
 
 Action mode (focused task): ←/→ step status, ↑/↓ reorder within column, `b/r/i/s/d` jump status, Enter edit, Esc cancel.
